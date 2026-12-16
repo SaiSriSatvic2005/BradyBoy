@@ -110,6 +110,7 @@ def run_brady():
     print("==========================")
     print("Type 'exit' to quit.")
 
+    contents = []
     while True:
 
         user_input = input("\nYou: ").strip()
@@ -123,14 +124,14 @@ def run_brady():
             break
 
         # Start a new conversation turn
-        contents = [
+        contents.append(
             types.Content(
                 role="user",
                 parts=[
                     types.Part.from_text(text=user_input)
                 ]
             )
-        ]
+        )
 
         try:
 
@@ -177,7 +178,9 @@ def run_brady():
                 contents.append(
                     types.Content(
                         role="user",
-                        parts=function_responses
+                        parts=[
+                            types.Part.from_text(text=user_input)
+                        ]
                     )
                 )
 
