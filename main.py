@@ -1,114 +1,211 @@
 
+import os
 from datetime import datetime
+from pathlib import Path
+
+from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from dotenv import load_dotenv
-import os
 
-# Load API key
+
+# 1. CONFIGURATION
+
 load_dotenv()
-client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY")
-)
 
-# -------------------------------
-# 1. TOOLS
-# -------------------------------
+api_key = os.getenv("GEMINI_API_KEY")
 
-# tool 1
+if not api_key:
+    raise ValueError("No key present!")
+
+client = genai.Client(api_key=api_key)
+
+MODEL = "gemini-3.5-flash-lite"
+MAX_TOOL_ROUNDS = 5
+
+
+# 2. TOOLS
+
 def get_time():
-    """Returns the current system time."""
     return datetime.now().strftime("%I:%M:%S %p")
 
-# tool 2
+
 def list_files():
-    """Lists files in the current Brady project."""
-    files = os.listdir(".")
-    return files
+    return [
+        item.name
+        for item in Path(".").iterdir()
+        if item.name not in [".env", ".venv"]
+    ]
 
 
-# available tools
+# 3. TOOL REGISTRY
+
 tools = {
     "get_time": get_time,
     "list_files": list_files
 }
 
-# -------------------------------
-# 3. Describing tools to gemini
-# -------------------------------
+
+# 4. TOOL DECLARATIONS
 
 tool_declarations = [
     types.FunctionDeclaration(
-        name = "get_time",
-        description = "get the current system time."
+        name="get_time",
+        description="Returns the current system time."
     ),
     types.FunctionDeclaration(
         name="list_files",
-        description="list files and folders in the current brady project directory."
+        description="Lists files and folders in the Brady project."
     )
 ]
 
-#config gemini
-config = types.GenerateContentConfig(
+tool_config = types.GenerateContentConfig(
     tools=[
-        types.Tool(function_declarations=tool_declarations)
+        types.Tool(
+            function_declarations=tool_declarations
+        )
     ]
 )
 
 
-# -------------------------------
-# 4. AGENT LOOP - running brady
-# -------------------------------
+# 5. TOOL EXECUTOR
 
-def run_agent():
+def execute_tool(call):
 
-    print("\n========================")
-    print("       BRADY v0.3")
-    print("========================")
+    tool_name = call.name
+
+    print(f"\n[TOOL SELECTED] {tool_name}")
+
+    if tool_name not in tools:
+        return {
+            "success": False,
+            "error": "Unknown or unauthorized tool."
+        }
+
+    try:
+        result = tools[tool_name]()
+
+        print("[TOOL EXECUTED SUCCESSFULLY!]")
+
+        return {
+            "success": True,
+            "result": result
+        }
+
+    except Exception as error:
+
+        print("[TOOL EXECUTION FAILED]", error)
+
+        return {
+            "success": False,
+            "error": str(error)
+        }
+
+
+# 6. AGENT LOOP
+
+def run_brady():
+
+    print("\n==========================")
+    print("       BRADY v0.4")
+    print("==========================")
+    print("Type 'exit' to quit.")
 
     while True:
 
         user_input = input("\nYou: ").strip()
 
-        # Handle application commands locally
+        if not user_input:
+            continue
+
+        # Handle local application commands
         if user_input.lower() in ["exit", "quit", "stop"]:
             print("Brady: Shutting down. Goodbye!")
             break
 
-        # Ask Gemini
+        # Start a new conversation turn
+        contents = [
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_text(text=user_input)
+                ]
+            )
+        ]
 
-        response = client.models.generate_content(
-            model = "gemini-3.5-flash-lite",
-            contents=user_input,
-            config=config
-        )
+        try:
 
-        # check whether gemini requested a tool
-        function_calls = response.function_calls
+            response = client.models.generate_content(
+                model=MODEL,
+                contents=contents,
+                config=tool_config
+            )
 
-        if function_calls:
+            tool_rounds = 0
 
-            for call in function_calls:
+            # Continue while Gemini requests tools
+            while response.function_calls:
 
-                print(f"\n[TOOL SELECTED] {call.name}")
+                tool_rounds += 1
 
-                #execute slected py func
+                if tool_rounds > MAX_TOOL_ROUNDS:
+                    print("Brady: Maximum tool execution rounds reached.")
+                    break
 
-                if call.name in tools:
-                    result=tools[call.name]()
+                print(f"\n[AGENT LOOP] Tool round {tool_rounds}")
+
+                # Preserve Gemini's function call
+                model_content = response.candidates[0].content
+                contents.append(model_content)
+
+                # Collect function responses
+                function_responses = []
+
+                for call in response.function_calls:
+
+                    result = execute_tool(call)
+
                     print("[TOOL RESULT]", result)
 
-                else:
-                    result = "unkown tool"
+                    function_responses.append(
+                        types.Part.from_function_response(
+                            name=call.name,
+                            response=result
+                        )
+                    )
 
-                print("Brady: ",result)
+                # Return results to Gemini
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=function_responses
+                    )
+                )
 
-        else:
-            print("\nBrady: ", response.text)
+                print("[AGENT LOOP] Sending results to Gemini...")
 
-# -------------------------------
-# 5. START BRADY
-# -------------------------------
+                response = client.models.generate_content(
+                    model=MODEL,
+                    contents=contents,
+                    config=tool_config
+                )
+
+            # Display final response AFTER tool loop
+            if response.function_calls:
+                print("\nBrady: I reached the tool execution limit.")
+
+            elif response.text:
+                print("\nBrady:", response.text)
+
+            else:
+                print("\nBrady: I couldn't generate a final response.")
+
+        except Exception as error:
+
+            print("\n[AGENT ERROR]", error)
+            print("Brady: Something went wrong. Let's try again.")
+
+
+# 7. START BRADY
 
 if __name__ == "__main__":
-    run_agent()
+    run_brady()
