@@ -1,0 +1,45 @@
+from google.genai import types
+
+
+class ConversationManager:
+    """Tracks the alternating user/model script sent to Gemini."""
+
+    def __init__(self):
+        self.contents: list[types.Content] = []
+
+    def add_user_message(self, text: str) -> None:
+        self.contents.append(
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=text)],
+            )
+        )
+
+    def add_model_content(self, content: types.Content) -> None:
+        """Save Gemini's exact response (text or tool-call request) into history."""
+        if content is not None:
+            self.contents.append(content)
+
+    def add_model_text(self, text: str) -> None:
+        """Save a plain text reply from Brady into history."""
+        self.contents.append(
+            types.Content(
+                role="model",
+                parts=[types.Part.from_text(text=text)],
+            )
+        )
+
+    def add_tool_responses(self, response_parts: list[types.Part]) -> None:
+        """Send tool execution results back to Gemini as the next user turn."""
+        self.contents.append(
+            types.Content(
+                role="user",
+                parts=response_parts,
+            )
+        )
+
+    def get_contents(self) -> list[types.Content]:
+        return list(self.contents)
+
+    def clear(self) -> None:
+        self.contents.clear()

@@ -105,3 +105,17 @@ def test_policy_blocks_auto_save_for_sensitive_info():
     )
     assert outcome["decision"] == "ASK_PERMISSION"
     assert retrieve_memory(category="background", keyword="123 Main Street") == []
+
+def test_retrieve_memory_escapes_sql_wildcards():
+    """Searching for '%' or '_' must match literal characters, not every memory."""
+    save_memory("preference", "100% committed to clean tests.", "user_explicit")
+    save_memory("preference", "Use snake_case variable names.", "user_explicit")
+    save_memory("preference", "Completely unrelated note.", "user_explicit")
+
+    percent_hits = retrieve_memory(keyword="%")
+    assert len(percent_hits) == 1
+    assert "100%" in percent_hits[0]["content"]
+
+    underscore_hits = retrieve_memory(keyword="_")
+    assert len(underscore_hits) == 1
+    assert "snake_case" in underscore_hits[0]["content"]

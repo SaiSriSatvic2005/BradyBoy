@@ -34,23 +34,46 @@
 - **Fix:** Committed cleanly, fast-forward merged `main` to match, and pushed `origin/main`.
 - **Lesson:** Always check `git status` and `git branch` before starting a coding session so new work lands on the intended branch.
 
+### ISSUE-08 — Import-Time Crash When `GEMINI_API_KEY` Is Missing (`Resolved in config/settings.py`)
+- **File:** `main.py` -> `config/settings.py`
+- **What went wrong:** `main.py` ran `load_dotenv()` and `raise ValueError("No key present!")` at module top level, making it impossible to safely import or test modules offline without a live API key.
+- **Fix:** `config/settings.py` reads `GEMINI_API_KEY` safely with default `""` and defers validation until a live `GeminiClient` actually connects.
+- **Lesson:** Keep module imports side-effect-free (no network calls, no DB writes, no fatal env crashes at import time).
+
+### ISSUE-09 — `sqlite3.Row` Breaks Gemini `FunctionResponse` Serialization (`Fixed in core/tool_executor.py`)
+- **Files:** `memory/memory_manager.py`, `core/tool_executor.py`
+- **What went wrong:** `retrieve_memory()` returns `sqlite3.Row` objects. Passing them into Gemini `Part.from_function_response` caused `PydanticSerializationError` during JSON serialization.
+- **Fix:** Added `to_json_safe()` in `core/tool_executor.py` to normalize `sqlite3.Row`, `Path`, `datetime`, and nested containers before returning tool output. Verified by `test_executor_serializes_sqlite_rows_safely_for_gemini`.
+
+### ISSUE-11 — SQL `LIKE` Wildcard Leakage in `retrieve_memory` (`Fixed in memory/memory_manager.py`)
+- **File:** `memory/memory_manager.py` (`retrieve_memory`)
+- **What went wrong:** Unescaped `%` and `_` in `keyword` acted as SQL wildcards.
+- **Fix:** Escaped `\`, `%`, and `_` using `ESCAPE '\'`. Verified by `test_retrieve_memory_escapes_sql_wildcards`.
+
+### ISSUE-12 — Extra Hallucinated Tool Arguments Ignored by Default `BaseModel` (`Fixed in core/tool_executor.py`)
+- **Files:** `core/tool_registry.py`, `core/tool_executor.py`, `tests/test_tool_system.py`
+- **What happened:** `EchoArgs(BaseModel)` did not inherit `ToolArgs`, causing `test_executor_rejects_extra_hallucinated_args` to fail initially.
+- **Fix:** Enforced `model_validate(args_dict, extra="forbid")` inside `ToolExecutor.execute()` AND inherited `EchoArgs(ToolArgs)`. Verified by `test_executor_rejects_extra_hallucinated_args`.
+- **Lesson:** Enforce safety boundaries centrally in the executor rather than trusting every schema author to remember a base class.
+
+### ISSUE-05 — Conversation Amnesia & Zero-Argument Tool Dispatch (`Fixed in core/ & main.py`)
+- **Files:** `core/conversation.py`, `core/tool_registry.py`, `core/tool_executor.py`, `core/agent.py`, `main.py`
+- **Fix:** `AgentEngine` persists Gemini's final replies into `ConversationManager` and executes Pydantic-validated arguments through `ToolExecutor`. Verified by `tests/test_agent_tool_loop.py`.
+
+### ISSUE-06 — The "Brain–Memory Split" (`Fixed in agent/brain.py & main.py`)
+- **Files:** `agent/brain.py`, `main.py`
+- **Fix:** `BradyBrain` injects active SQLite memories into Gemini's system prompt and exposes policy-gated `search_memories` and `save_user_memory` tools. Verified by `tests/test_brain_integration.py` (25 total tests passing).
+
 ---
 
 ## Open Issues (Scheduled in Upcoming Sessions)
-
-### ISSUE-05 — Conversation Amnesia & Zero-Argument Tool Dispatch (`Open — Target: Session 4`)
-- **File:** `main.py` (`run_brady`, `execute_tool`)
-- **What's wrong:**
-  1. `contents` appends user messages and tool rounds, but **never appends Gemini's final text reply** (`response.candidates[0].content`), so Brady forgets its own previous answers on the next turn.
-  2. `execute_tool(call)` executes `tools[tool_name]()` with zero arguments (`call.args` is ignored).
-- **Planned Fix:** Refactor into `core/conversation.py`, `core/tool_registry.py`, and `core/tool_executor.py` using Pydantic schemas and proper assistant-turn persistence.
-
-### ISSUE-06 — The "Brain–Memory Split" (`Open — Target: Session 5`)
-- **File:** `main.py`
-- **What's wrong:** `database/brady_memory.db` already has 11 tables (`memories`, `projects`, `tasks`, `people`, etc.), yet `main.py` never retrieves stored memories into Gemini's prompt or exposes memory/project tools to Gemini.
-- **Planned Fix:** Wire `ContextBuilder` and Phase-1 memory/task tools into `core/agent.py`.
 
 ### ISSUE-07 — Missing Migration Scripts for 7 Domain Tables (`Open — Target: v0.6`)
 - **Folder:** `database/migrations/`
 - **What's wrong:** `people`, `relationships`, `projects`, `project_updates`, `tasks`, `routines`, and `constraints` exist in `database/schema.sql` and `database/brady_memory.db`, but no incremental migration script in `database/migrations/` creates them if upgrading an older DB without running `schema.sql`.
 - **Planned Fix:** Add an idempotent migration script + unified migration runner (`database/migrations/runner.py`).
+
+### ISSUE-10 — Rejected Preference Proposals Re-Trigger Immediately ("Nag Bug") (`Open — Target: v0.6`)
+- **File:** `personalization/pending_preference_manager.py` (`create_pending_preference`)
+- **What's wrong:** Even after a user rejects a pending preference (`status = 'rejected'`), the old `interaction_events` remain in the DB and `create_pending_preference` only checks `WHERE status = 'pending'`. Running `run_personalization()` again immediately re-proposes the rejected preference.
+- **Planned Fix:** Check recent `'rejected'` proposals (or cooldown / dismissal tracking) before creating a duplicate proposal.

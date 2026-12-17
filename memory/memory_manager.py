@@ -224,8 +224,13 @@ def retrieve_memory(category=None, keyword=None):
             parameters.append(category.strip().lower())
 
         if keyword:
-            query += " AND content LIKE ?"
-            parameters.append(f"%{keyword}%")
+            escaped_keyword = (
+                keyword.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            query += " AND content LIKE ? ESCAPE '\\'"
+            parameters.append(f"%{escaped_keyword}%")
 
         cursor.execute(query, parameters)
 
