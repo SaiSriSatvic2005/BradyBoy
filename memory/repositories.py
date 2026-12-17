@@ -276,3 +276,88 @@ class TaskRepository:
             return cursor.rowcount == 1
         finally:
             conn.close()
+
+
+class ReminderRepository:
+    """Manages SQLite-backed scheduled reminders."""
+
+    @staticmethod
+    def create_reminder(title: str, remind_at: str) -> int:
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Reminder title cannot be empty.")
+        if not isinstance(remind_at, str) or not remind_at.strip():
+            raise ValueError("Reminder time cannot be empty.")
+
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                "INSERT INTO reminders (title, remind_at) VALUES (?, ?)",
+                (title.strip(), remind_at.strip()),
+            )
+            conn.commit()
+            return cursor.lastrowid
+        finally:
+            conn.close()
+
+    @staticmethod
+    def list_pending_reminders() -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, title, remind_at, status, created_at
+                FROM reminders
+                WHERE status = 'pending'
+                ORDER BY remind_at ASC, id ASC
+                """
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_due_reminders(now_iso: str) -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, title, remind_at, status
+                FROM reminders
+                WHERE status = 'pending' AND remind_at <= ?
+                ORDER BY remind_at ASC, id ASC
+                """,
+                (now_iso,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def mark_triggered(reminder_id: int) -> bool:
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                """
+                UPDATE reminders
+                SET status = 'triggered', triggered_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'pending'
+                """,
+                (reminder_id,),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+    @staticmethod
+    def cancel_reminder(reminder_id: int) -> bool:
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                "UPDATE reminders SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
+                (reminder_id,),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+        finally:
+            conn.close()

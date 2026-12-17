@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
 from google.genai import types
@@ -12,7 +12,12 @@ from intelligence.context_builder import ContextBuilder
 from intelligence.gemini_client import GeminiClient
 from intelligence.interaction_extractor import InteractionExtractor
 from memory.memory_manager import process_memory_proposal, retrieve_memory
-from memory.repositories import ProjectRepository, SessionRepository, TaskRepository
+from memory.repositories import (
+    ProjectRepository,
+    ReminderRepository,
+    SessionRepository,
+    TaskRepository,
+)
 
 
 class SearchMemoryArgs(ToolArgs):
@@ -42,6 +47,18 @@ class ManageTaskArgs(ToolArgs):
     title: Optional[str] = Field(default=None, description="Task title (required for create)")
     task_id: Optional[int] = Field(default=None, description="Task ID (required for complete)")
     deadline: Optional[str] = Field(default=None, description="Optional deadline text")
+
+
+class ManageReminderArgs(ToolArgs):
+    action: Literal["create", "list", "cancel"] = Field(
+        ..., description="Create, list, or cancel a reminder"
+    )
+    title: Optional[str] = Field(default=None, description="Reminder title (for create)")
+    remind_at: Optional[str] = Field(
+        default=None,
+        description="ISO-8601 UTC timestamp such as 2026-12-18T18:00:00+00:00 (for create)",
+    )
+    reminder_id: Optional[int] = Field(default=None, description="Reminder ID (for cancel)")
 
 
 def _get_time() -> str:
@@ -80,6 +97,24 @@ def _manage_task(
         return {"success": False, "error": "task_id is required to complete a task."}
     updated = TaskRepository.update_task_status(task_id=task_id, status="completed")
     return {"success": updated, "task_id": task_id}
+
+
+def _manage_reminder(
+    action: str,
+    title: str | None = None,
+    remind_at: str | None = None,
+    reminder_id: int | None = None,
+) -> dict[str, Any]:
+    if action == "list":
+        return {"success": True, "reminders": ReminderRepository.list_pending_reminders()}
+    if action == "create":
+        if not title or not remind_at:
+            return {"success": False, "error": "Both title and remind_at are required."}
+        new_id = ReminderRepository.create_reminder(title=title, remind_at=remind_at)
+        return {"success": True, "reminder_id": new_id}
+    if reminder_id is None:
+        return {"success": False, "error": "reminder_id is required to cancel."}
+    return {"success": ReminderRepository.cancel_reminder(reminder_id), "reminder_id": reminder_id}
 
 
 def _build_default_registry() -> ToolRegistry:
@@ -124,12 +159,19 @@ def _build_default_registry() -> ToolRegistry:
         args_schema=ManageTaskArgs,
         risk_tier="REVERSIBLE_WRITE",
     )
+    registry.register(
+        "manage_reminder",
+        "Creates, lists, or cancels scheduled reminders.",
+        _manage_reminder,
+        args_schema=ManageReminderArgs,
+        risk_tier="REVERSIBLE_WRITE",
+    )
 
     return registry
 
 
 class BradyBrain:
-    """High-level facade connecting Gemini, typed tools, sessions, and hybrid memory."""
+    """High-level facade connecting Gemini, safety approvals, sessions, and hybrid memory."""
 
     def __init__(self, llm_client: Any | None = None, session_title: str | None = None):
         self.llm = llm_client or GeminiClient()
@@ -143,10 +185,17 @@ class BradyBrain:
         self.context_builder = ContextBuilder()
         self.extractor = InteractionExtractor(self.llm)
         self.session_id = SessionRepository.create_session(title=session_title)
+        self._pending_user_message: str | None = None
 
     def get_startup_briefing(self) -> str:
-        """Return a short proactive greeting if prior context exists."""
+        """Return a short proactive greeting including due reminders and prior context."""
         lines: list[str] = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+        due_reminders = ReminderRepository.get_due_reminders(now_iso)
+        for rem in due_reminders:
+            lines.append(f"Reminder due [#{rem['id']}]: {rem['title']} (at {rem['remind_at']})")
+            ReminderRepository.mark_triggered(rem["id"])
+
         projects = ProjectRepository.list_projects(status="active")[:2]
         tasks = TaskRepository.list_tasks(status="pending")[:3]
         summaries = SessionRepository.get_recent_summaries(limit=1)
@@ -169,8 +218,26 @@ class BradyBrain:
     def chat(self, user_message: str) -> AgentTurnResult:
         memory_summary = self.context_builder.build(user_message)
         turn = self.engine.run_turn(user_message, memory_summary=memory_summary)
+        if turn.approval_request is not None:
+            self._pending_user_message = user_message
+            return turn
+
         SessionRepository.append_message(self.session_id, "user", user_message)
         SessionRepository.append_message(self.session_id, "model", turn.reply)
+        return turn
+
+    def resolve_pending_tool(self, approved: bool) -> AgentTurnResult:
+        """Approve or deny a paused Tier-2 tool call and finish the turn."""
+        try:
+            turn = self.engine.resolve_approval(approved=approved)
+        except Exception:
+            self._pending_user_message = None
+            raise
+
+        if turn.approval_request is None and self._pending_user_message is not None:
+            SessionRepository.append_message(self.session_id, "user", self._pending_user_message)
+            SessionRepository.append_message(self.session_id, "model", turn.reply)
+            self._pending_user_message = None
         return turn
 
     def end_session(self, use_llm: bool = True) -> str | None:

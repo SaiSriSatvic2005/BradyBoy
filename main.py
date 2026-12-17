@@ -107,7 +107,7 @@ def handle_preference_confirmation(pending_id, user_input):
 
 def run_brady():
     print("\n==========================")
-    print("       BRADY v0.6")
+    print("       BRADY v0.7")
     print("==========================")
     print("Type 'exit' to quit.")
 
@@ -158,6 +158,16 @@ def run_brady():
 
         try:
             turn = brain.chat(user_input)
+
+            while turn.approval_request is not None:
+                req = turn.approval_request
+                print(f"\n[APPROVAL REQUIRED] Tool: {req.tool} | Args: {req.args}")
+                print(f"Reason: {req.reason}")
+                choice = input("Allow this action? (yes/no): ").strip().lower()
+                while choice not in {"yes", "y", "no", "n"}:
+                    choice = input("Please reply 'yes' or 'no': ").strip().lower()
+                turn = brain.resolve_pending_tool(approved=choice in {"yes", "y"})
+
             for event in turn.tool_events:
                 print(f"\n[TOOL SELECTED] {event['tool']}")
                 print("[TOOL RESULT]", event["result"])

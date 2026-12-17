@@ -119,3 +119,11 @@ class ToolExecutor:
                 tool_name, spec.risk_tier, "error", clean_args, safe_error, duration_ms=elapsed_ms
             )
             return {"success": False, "error": safe_error}
+
+    def record_rejection(self, tool_name: str, raw_args: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Record an explicit user denial of a Tier-2 tool call and return structured error."""
+        spec = self.registry.get(tool_name)
+        tier = spec.risk_tier if spec else "UNKNOWN"
+        reason = f"User denied permission to run '{tool_name}'."
+        self.audit.record(tool_name, tier, "rejected", raw_args or {}, reason)
+        return {"success": False, "rejected": True, "error": reason}

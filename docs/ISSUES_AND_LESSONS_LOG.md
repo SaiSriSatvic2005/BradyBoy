@@ -128,8 +128,12 @@
 
 ---
 
+### ISSUE-24 — Tier-2 `approval_required` Pause/Resume Flow in `AgentEngine` (`Fixed in core/agent.py, agent/brain.py & main.py`)
+- **Files:** `core/agent.py`, `core/tool_executor.py`, `agent/brain.py`, `main.py`
+- **Fix:** Added `_PendingToolBatch` pause/resume state machine in `AgentEngine.resolve_approval()`, `BradyBrain.resolve_pending_tool()`, and interactive confirmation loop in `main.py`, preserving valid turn alternation on both approval and denial. Verified by `tests/test_v07_step2.py`.
+
+---
+
 ## Open Issues (Scheduled in Upcoming Sessions)
 
-### ISSUE-24 — Tier-2 `approval_required` Pause/Resume Flow in `AgentEngine` (`Open — Target: Session 7 Step 2`)
-- **Files:** `core/agent.py`, `agent/brain.py`, `main.py`
-- **Status:** `ToolExecutor` returns `{"success": False, "approval_required": True, ...}` for Tier-2 (`EXTERNAL_OR_OS` / `SENSITIVE`) tools, and `AgentEngine` does not yet pause mid-turn to ask the user and resume with `approved=True`. This is the exact focus of **Session 7, Step 2**.
+_No open issues currently!_
