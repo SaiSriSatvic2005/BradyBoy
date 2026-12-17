@@ -1,5 +1,7 @@
 .env
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
 *.db
+.pytest_cache/
+logs/
