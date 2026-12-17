@@ -1,4 +1,4 @@
-
+from memory_policy import decide_memory_action
 import sqlite3
 
 DB_NAME = "brady_memory.db"
@@ -283,102 +283,126 @@ def delete_memory(memory_id):
         connection.close()
 
 
+def process_memory_proposal(
+    category,
+    content,
+    source,
+    classification,
+    sensitivity,
+    confidence=1.0,
+    memory_key=None,
+    explicit_request=False,
+    ambiguous=False,
+    existing_memory_id=None
+):
+    # Ask the policy engine what action is allowed
+    decision = decide_memory_action(
+        classification=classification,
+        sensitivity=sensitivity,
+        explicit_request=explicit_request,
+        ambiguous=ambiguous
+    )
+
+    action = decision["action"]
+
+    # Automatically save approved new memories
+    if action == "AUTO_SAVE":
+        result = save_memory(
+            category=category,
+            content=content,
+            source=source,
+            confidence=confidence,
+            memory_key=memory_key
+        )
+
+        return {
+            "decision": action,
+            "result": result
+        }
+
+    # Update only when the user explicitly requested it
+    if action == "UPDATE":
+
+        if existing_memory_id is None:
+            return {
+                "decision": "REJECT",
+                "message": "Existing memory ID is required."
+            }
+
+        result = update_memory(
+            existing_memory_id,
+            content
+        )
+
+        return {
+            "decision": action,
+            "result": result
+        }
+
+    # For all other decisions, do not modify the database
+    return {
+        "decision": action,
+        "message": decision["reason"]
+    }
+
+
+
 # ==========================================
 # 6. TESTING
 # ==========================================
 
+
+
+
 if __name__ == "__main__":
 
-    print("\n========== BRADY MEMORY TESTS ==========\n")
-
-    # A dedicated test key so these tests do not
-    # interfere with your real memories.
-    test_key = "brady_conflict_test_20261217"
-
-    # Clean up only records created with this test key.
-    connection = sqlite3.connect(DB_NAME)
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        DELETE FROM memories
-        WHERE category = 'preference'
-        AND memory_key = ?
-    """, (test_key,))
-
-    connection.commit()
-    connection.close()
-
-    # TEST 1: Invalid category
-    result = save_memory(
-        category="invalid_category",
-        content="Testing memory",
-        source="testing"
-    )
-    print("TEST 1 - Invalid category:", result)
-
-    # TEST 2: Empty content
-    result = save_memory(
+    # TEST 1: Save new memory
+    first = process_memory_proposal(
         category="preference",
-        content="",
-        source="testing"
-    )
-    print("\nTEST 2 - Empty content:", result)
-
-    # TEST 3: Invalid confidence
-    result = save_memory(
-        category="preference",
-        content="Testing memory",
+        content="I enjoy practical Python exercises",
         source="testing",
-        confidence=1.5
+        classification="new",
+        sensitivity="non_sensitive",
+        memory_key="brady_policy_test"
     )
-    print("\nTEST 3 - Invalid confidence:", result)
 
-    # TEST 4: Invalid memory key
-    result = save_memory(
+    print("\nTEST 1 - New memory:")
+    print(first)
+
+    # Extract the generated memory ID
+    memory_id = first["result"]["memory_id"]
+
+    # TEST 2: Ambiguous update
+    second = process_memory_proposal(
         category="preference",
-        content="Testing memory",
+        content="I might prefer Java",
         source="testing",
-        memory_key=123
+        classification="update",
+        sensitivity="non_sensitive",
+        explicit_request=False
     )
-    print("\nTEST 4 - Invalid memory key:", result)
 
-    # TEST 5: Save a new memory
-    first = save_memory(
+    print("\nTEST 2 - Ambiguous update:")
+    print(second)
+
+    # TEST 3: Explicit update
+    third = process_memory_proposal(
         category="preference",
-        content="I prefer testing technology A",
+        content="I prefer Java",
         source="testing",
-        memory_key=test_key
+        classification="update",
+        sensitivity="non_sensitive",
+        explicit_request=True,
+        existing_memory_id=memory_id
     )
-    print("\nTEST 5 - New memory:", first)
 
-    # TEST 6: Save an exact duplicate
-    second = save_memory(
-        category="preference",
-        content="I prefer testing technology A",
-        source="testing",
-        memory_key=test_key
-    )
-    print("\nTEST 6 - Duplicate:", second)
+    print("\nTEST 3 - Explicit update:")
+    print(third)
 
-    # TEST 7: Same key, different content
-    third = save_memory(
-        category="preference",
-        content="I prefer testing technology B",
-        source="testing",
-        memory_key=test_key
-    )
-    print("\nTEST 7 - Conflict:", third)
+    # TEST 4: Verify updated memory
+    print("\nTEST 4 - Verify database:")
+    print(retrieve_memory(category="preference", keyword="I prefer Java"))
 
-    # TEST 8: Retrieve the test memory
-    retrieved = retrieve_memory(
-        category="preference",
-        keyword="testing technology A"
-    )
-    print("\nTEST 8 - Retrieval:", retrieved)
-
-    # Clean up test record
-    if first.get("success") and not first.get("duplicate"):
-        cleanup = delete_memory(first["memory_id"])
-        print("\nTEST CLEANUP:", cleanup)
-
-    print("\n========== TESTS COMPLETED ==========\n")
+    # Cleanup
+    print("\nTEST CLEANUP:")
+    print(delete_memory(memory_id))
