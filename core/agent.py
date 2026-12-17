@@ -269,3 +269,10 @@ class AgentEngine:
             self._pending_batch = None
             self.conversation.truncate(batch.checkpoint)
             raise
+
+    def cancel_pending_approval(self) -> None:
+        """Abort a paused approval turn and roll back uncommitted user messages cleanly."""
+        if self._pending_batch is not None:
+            checkpoint = self._pending_batch.checkpoint
+            self._pending_batch = None
+            self.conversation.truncate(checkpoint)

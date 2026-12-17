@@ -193,3 +193,18 @@ CREATE TABLE IF NOT EXISTS reminders (
 
 CREATE INDEX IF NOT EXISTS idx_reminders_status
     ON reminders(status);
+
+
+-- ==========================================
+-- v0.8 FILE TOOLS & UNDO JOURNAL TABLES
+-- ==========================================
+
+CREATE TABLE IF NOT EXISTS undo_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action_type TEXT NOT NULL,
+    target_dir TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'applied',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    reverted_at TEXT
+);

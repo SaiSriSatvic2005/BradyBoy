@@ -2,7 +2,7 @@ from memory.database import get_connection, get_db_path
 
 
 def test_isolated_db_has_all_tables():
-    """Verify tests run on a temporary DB with all 16 schema tables created."""
+    """Verify tests run on a temporary DB with all 17 schema tables created."""
     assert get_db_path().name == "test_brady.db"
 
     connection = get_connection()
@@ -33,6 +33,7 @@ def test_isolated_db_has_all_tables():
         "session_summaries",
         "audit_logs",
         "reminders",
+        "undo_logs",
     }
     assert expected.issubset(table_names)
 
@@ -58,4 +59,16 @@ def test_v07_migration_preserves_existing_data():
     migrate_database()
 
     rows = retrieve_memory(keyword="Keep me safe")
+    assert len(rows) == 1
+
+
+def test_v08_migration_preserves_existing_data():
+    from database.migrations.migrate_v08_tools import migrate_database
+    from memory.memory_manager import retrieve_memory, save_memory
+
+    save_memory("preference", "Keep me safe across v0.8 migration.", "user_explicit")
+
+    migrate_database()
+
+    rows = retrieve_memory(keyword="v0.8 migration")
     assert len(rows) == 1

@@ -29,11 +29,16 @@ class ContextBuilder:
         if memories:
             ranked_memories = sorted(
                 memories,
-                key=lambda m: self._score_text(query_tokens, m["content"]),
+                key=lambda m: self._score_text(query_tokens, m.get("content") or ""),
                 reverse=True,
             )[:12]
-            lines = [f"- [{m['category']}] {m['content']}" for m in ranked_memories]
-            sections.append("Saved Preferences & Facts:\n" + "\n".join(lines))
+            lines = [
+                f"- [{m.get('category') or 'general'}] {m.get('content') or ''}"
+                for m in ranked_memories
+                if m.get("content")
+            ]
+            if lines:
+                sections.append("Saved Preferences & Facts:\n" + "\n".join(lines))
 
         # 2. Active projects and latest progress
         projects = ProjectRepository.list_projects(status="active")[:5]

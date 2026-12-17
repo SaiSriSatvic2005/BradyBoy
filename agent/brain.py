@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Sequence
+from pathlib import Path
 
 from google.genai import types
 from pydantic import Field
@@ -18,6 +19,9 @@ from memory.repositories import (
     SessionRepository,
     TaskRepository,
 )
+from tools.browser_tools import BrowserToolkit
+from tools.file_tools import FileToolkit
+from tools.system_tools import ALLOWED_APPS, SystemToolkit
 
 
 class SearchMemoryArgs(ToolArgs):
@@ -61,6 +65,38 @@ class ManageReminderArgs(ToolArgs):
     reminder_id: Optional[int] = Field(default=None, description="Reminder ID (for cancel)")
 
 
+class DirArg(ToolArgs):
+    directory: str = Field(default=".", description="Permitted directory path to inspect or organize")
+
+
+class ReadFileArg(ToolArgs):
+    path: str = Field(..., description="Permitted file path to read")
+    max_chars: int = Field(default=8000, ge=100, le=50000, description="Max characters to read")
+
+
+class UndoFileArg(ToolArgs):
+    undo_id: Optional[int] = Field(default=None, description="Optional undo log ID (defaults to latest)")
+
+
+class OpenAppArg(ToolArgs):
+    app_name: Literal["vscode", "notepad", "explorer", "terminal", "chrome"] = Field(
+        ..., description="Allowlisted desktop application to launch"
+    )
+    target_path: Optional[str] = Field(
+        default=None, description="Optional permitted file or project folder path to open"
+    )
+
+
+class SearchWebArg(ToolArgs):
+    query: str = Field(..., description="Web search query (e.g., 'FastAPI WebSocket tutorial')")
+    max_results: int = Field(default=5, ge=1, le=10, description="Max search results")
+
+
+class FetchWebpageArg(ToolArgs):
+    url: str = Field(..., description="Public http/https URL to read and summarize")
+    max_chars: int = Field(default=6000, ge=200, le=20000, description="Max extracted chars")
+
+
 def _get_time() -> str:
     return datetime.now().strftime("%I:%M:%S %p")
 
@@ -88,9 +124,10 @@ def _manage_task(
     deadline: str | None = None,
 ) -> dict[str, Any]:
     if action == "create":
-        if not title:
+        clean_title = title.strip() if isinstance(title, str) else ""
+        if not clean_title:
             return {"success": False, "error": "Task title is required to create a task."}
-        new_id = TaskRepository.create_task(title=title, deadline=deadline)
+        new_id = TaskRepository.create_task(title=clean_title, deadline=deadline)
         return {"success": True, "task_id": new_id}
 
     if task_id is None:
@@ -117,7 +154,11 @@ def _manage_reminder(
     return {"success": ReminderRepository.cancel_reminder(reminder_id), "reminder_id": reminder_id}
 
 
-def _build_default_registry() -> ToolRegistry:
+def _build_default_registry(
+    file_toolkit: FileToolkit,
+    system_toolkit: SystemToolkit,
+    browser_toolkit: BrowserToolkit,
+) -> ToolRegistry:
     registry = ToolRegistry()
 
     registry.register("get_time", "Returns the current system time.", _get_time)
@@ -166,6 +207,74 @@ def _build_default_registry() -> ToolRegistry:
         args_schema=ManageReminderArgs,
         risk_tier="REVERSIBLE_WRITE",
     )
+    registry.register(
+        "list_permitted_directory",
+        "Lists files and folders inside a permitted directory.",
+        file_toolkit.list_directory,
+        args_schema=DirArg,
+        checks_paths=True,
+    )
+    registry.register(
+        "read_permitted_file",
+        "Reads a text file inside permitted directories with secrets redacted.",
+        file_toolkit.read_file,
+        args_schema=ReadFileArg,
+        checks_paths=True,
+    )
+    registry.register(
+        "plan_organize_directory",
+        "Previews how loose files in a directory would be organized without moving anything.",
+        file_toolkit.plan_organize_directory,
+        args_schema=DirArg,
+        checks_paths=True,
+    )
+    registry.register(
+        "execute_organize_directory",
+        "Organizes loose files into category folders and saves an undo log (requires approval).",
+        file_toolkit.execute_organize_directory,
+        args_schema=DirArg,
+        risk_tier="EXTERNAL_OR_OS",
+        checks_paths=True,
+    )
+    registry.register(
+        "undo_last_file_action",
+        "Reverts the most recent file organization action (requires approval).",
+        file_toolkit.undo_file_action,
+        args_schema=UndoFileArg,
+        risk_tier="EXTERNAL_OR_OS",
+    )
+    registry.register(
+        "get_system_info",
+        "Returns current OS, Python version, allowed file roots, and free disk space.",
+        system_toolkit.get_system_info,
+    )
+    registry.register(
+        "inspect_project_status",
+        "Inspects a permitted project folder for tech stack, git branch, changed files, and recent commits.",
+        system_toolkit.inspect_project_status,
+        args_schema=DirArg,
+        checks_paths=True,
+    )
+    registry.register(
+        "open_application",
+        f"Launches an allowlisted desktop app ({', '.join(sorted(ALLOWED_APPS))}), optionally at a permitted path (requires approval).",
+        system_toolkit.open_application,
+        args_schema=OpenAppArg,
+        risk_tier="EXTERNAL_OR_OS",
+        checks_paths=True,
+    )
+    registry.register(
+        "search_web",
+        "Searches the public web for tutorials, docs, and information.",
+        browser_toolkit.search_web,
+        args_schema=SearchWebArg,
+    )
+    registry.register(
+        "fetch_webpage",
+        "Fetches and extracts readable text from a public http/https webpage safely.",
+        browser_toolkit.fetch_webpage,
+        args_schema=FetchWebpageArg,
+    )
 
     return registry
 
@@ -173,9 +282,21 @@ def _build_default_registry() -> ToolRegistry:
 class BradyBrain:
     """High-level facade connecting Gemini, safety approvals, sessions, and hybrid memory."""
 
-    def __init__(self, llm_client: Any | None = None, session_title: str | None = None):
+    def __init__(
+        self,
+        llm_client: Any | None = None,
+        session_title: str | None = None,
+        allowed_roots: Sequence[Path] | None = None,
+        app_launcher: Any | None = None,
+        browser_toolkit: BrowserToolkit | None = None,
+    ):
         self.llm = llm_client or GeminiClient()
-        self.registry = _build_default_registry()
+        self.file_toolkit = FileToolkit(allowed_roots or settings.allowed_file_roots)
+        self.system_toolkit = SystemToolkit(self.file_toolkit, launcher=app_launcher)
+        self.browser_toolkit = browser_toolkit or BrowserToolkit()
+        self.registry = _build_default_registry(
+            self.file_toolkit, self.system_toolkit, self.browser_toolkit
+        )
         self.executor = ToolExecutor(self.registry)
         self.engine = AgentEngine(
             llm_client=self.llm,
@@ -239,6 +360,11 @@ class BradyBrain:
             SessionRepository.append_message(self.session_id, "model", turn.reply)
             self._pending_user_message = None
         return turn
+
+    def cancel_pending_tool(self) -> None:
+        """Cancel a paused approval cleanly if user aborts mid-prompt."""
+        self._pending_user_message = None
+        self.engine.cancel_pending_approval()
 
     def end_session(self, use_llm: bool = True) -> str | None:
         """Summarize and persist the current session for future cross-session recall."""

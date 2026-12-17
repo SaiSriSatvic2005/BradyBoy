@@ -38,7 +38,7 @@ PATH_ARG_KEYS = {
     "dst",
     "source",
     "target",
-    "url",
+    "target_path",
 }
 
 SECRET_PATTERNS = (

@@ -132,6 +132,22 @@
 - **Files:** `core/agent.py`, `core/tool_executor.py`, `agent/brain.py`, `main.py`
 - **Fix:** Added `_PendingToolBatch` pause/resume state machine in `AgentEngine.resolve_approval()`, `BradyBrain.resolve_pending_tool()`, and interactive confirmation loop in `main.py`, preserving valid turn alternation on both approval and denial. Verified by `tests/test_v07_step2.py`.
 
+### ISSUE-25 — Pre-v0.8 Codebase Sweep Fixes (`Fixed`)
+- **Files:** `intelligence/context_builder.py`, `memory/memory_manager.py`, `memory/repositories.py`, `core/agent.py`, `agent/brain.py`, `main.py`
+- **What was caught during full-codebase audit:**
+  1. Legacy `memories` rows with `category=NULL` or `content=NULL` could crash `_tokenize()` or print `[None]` in `ContextBuilder`.
+  2. `add_project_update()` and `_manage_task()` did not strip whitespace on descriptions/titles before insertion.
+  3. Cancelling (`Ctrl+C` / `EOF`) mid-approval in `main.py` could leave `_pending_batch` stuck in `AgentEngine`.
+- **Fix:** Added null-safe `ContextBuilder` formatting + `content IS NOT NULL` query guard, whitespace validation, and `cancel_pending_approval()` cleanup on abort.
+
+### ISSUE-26 — Pre-Browser Sweep: Windows Git UTF-8, Undo Overwrite, and `url` False-Positive Path Block (`Fixed`)
+- **Files:** `core/safety.py`, `tools/file_tools.py`, `tools/system_tools.py`
+- **What was caught before Step 3:**
+  1. `url` in `PATH_ARG_KEYS` would falsely block tutorial URLs containing words like `"credentials"`.
+  2. `_run_git()` lacked `encoding="utf-8", errors="replace"`, risking `UnicodeDecodeError` on Windows when commit messages contain `—` or UTF-8 characters.
+  3. `get_system_info()` assumed `allowed_roots[0]` exists on disk, and `undo_file_action()` could overwrite a newly created file at the old source path.
+- **Fix:** Removed `url` from filesystem `PATH_ARG_KEYS` (SSRF protection lives in `browser_tools.py`), added `target_path` to `PATH_ARG_KEYS`, enforced UTF-8 decoding in `_run_git()`, added existing-root fallback in `get_system_info()`, and used `_unique_destination()` during undo.
+
 ---
 
 ## Open Issues (Scheduled in Upcoming Sessions)

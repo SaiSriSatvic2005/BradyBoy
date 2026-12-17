@@ -217,6 +217,7 @@ def retrieve_memory(category=None, keyword=None):
             SELECT id, category, content, status
             FROM memories
             WHERE status = 'active'
+            AND content IS NOT NULL
         """
 
         parameters = []

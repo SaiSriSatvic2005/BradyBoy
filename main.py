@@ -107,7 +107,7 @@ def handle_preference_confirmation(pending_id, user_input):
 
 def run_brady():
     print("\n==========================")
-    print("       BRADY v0.7")
+    print("       BRADY v0.8")
     print("==========================")
     print("Type 'exit' to quit.")
 
@@ -172,7 +172,11 @@ def run_brady():
                 print(f"\n[TOOL SELECTED] {event['tool']}")
                 print("[TOOL RESULT]", event["result"])
             print("\nBrady:", turn.reply)
+        except (KeyboardInterrupt, EOFError):
+            brain.cancel_pending_tool()
+            print("\nBrady: Action cancelled.")
         except Exception as error:
+            brain.cancel_pending_tool()
             print("\n[AGENT ERROR]", error)
             print("Brady: Something went wrong. Let's try again.")
 

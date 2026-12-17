@@ -147,6 +147,10 @@ class ProjectRepository:
 
     @staticmethod
     def add_project_update(project_name: str, update_type: str, description: str) -> dict[str, Any]:
+        if not isinstance(update_type, str) or not update_type.strip():
+            raise ValueError("Update type cannot be empty.")
+        if not isinstance(description, str) or not description.strip():
+            raise ValueError("Update description cannot be empty.")
         project_id = ProjectRepository.upsert_project(project_name)
         conn = get_connection()
         try:
