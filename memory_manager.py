@@ -346,6 +346,45 @@ def process_memory_proposal(
     }
 
 
+def confirm_memory_update(
+    memory_id,
+    new_content,
+    confirmation
+):
+    """
+    Update a memory only after explicit user confirmation.
+    """
+
+    # Normalize the response
+    if not isinstance(confirmation, str):
+        return {
+            "success": False,
+            "message": "Invalid confirmation response."
+        }
+
+    confirmation = confirmation.strip().lower()
+
+    # Accepted responses
+    affirmative = {"yes", "y", "confirm", "yes please"}
+    negative = {"no", "n", "cancel", "no thanks"}
+
+    if confirmation in negative:
+        return {
+            "success": False,
+            "cancelled": True,
+            "message": "Memory update cancelled. Existing memory preserved."
+        }
+
+    if confirmation not in affirmative:
+        return {
+            "success": False,
+            "pending": True,
+            "message": "Please answer yes or no."
+        }
+
+    # Update only after confirmation
+    return update_memory(memory_id, new_content)
+
 
 # ==========================================
 # 6. TESTING
@@ -354,55 +393,55 @@ def process_memory_proposal(
 
 
 
+
 if __name__ == "__main__":
 
-    # TEST 1: Save new memory
-    first = process_memory_proposal(
+    # Create a temporary memory
+    saved = save_memory(
         category="preference",
-        content="I enjoy practical Python exercises",
+        content="My favourite language is Java",
         source="testing",
-        classification="new",
-        sensitivity="non_sensitive",
-        memory_key="brady_policy_test"
+        memory_key="confirmation_test"
     )
 
-    print("\nTEST 1 - New memory:")
-    print(first)
+    print("Initial memory:", saved)
 
-    # Extract the generated memory ID
-    memory_id = first["result"]["memory_id"]
+    memory_id = saved["memory_id"]
 
-    # TEST 2: Ambiguous update
-    second = process_memory_proposal(
-        category="preference",
-        content="I might prefer Java",
-        source="testing",
-        classification="update",
-        sensitivity="non_sensitive",
-        explicit_request=False
+    # Test 1: User declines
+    declined = confirm_memory_update(
+        memory_id,
+        "My favourite language is Python",
+        "no"
     )
 
-    print("\nTEST 2 - Ambiguous update:")
-    print(second)
+    print("\nTest 1 - Declined:")
+    print(declined)
 
-    # TEST 3: Explicit update
-    third = process_memory_proposal(
-        category="preference",
-        content="I prefer Java",
-        source="testing",
-        classification="update",
-        sensitivity="non_sensitive",
-        explicit_request=True,
-        existing_memory_id=memory_id
+    # Test 2: Invalid confirmation
+    invalid = confirm_memory_update(
+        memory_id,
+        "My favourite language is Python",
+        "maybe"
     )
 
-    print("\nTEST 3 - Explicit update:")
-    print(third)
+    print("\nTest 2 - Invalid response:")
+    print(invalid)
 
-    # TEST 4: Verify updated memory
-    print("\nTEST 4 - Verify database:")
-    print(retrieve_memory(category="preference", keyword="I prefer Java"))
+    # Test 3: User confirms
+    approved = confirm_memory_update(
+        memory_id,
+        "My favourite language is Python",
+        "yes"
+    )
+
+    print("\nTest 3 - Approved:")
+    print(approved)
+
+    # Verify database
+    print("\nFinal memory:")
+    print(retrieve_memory(category="preference", keyword="favourite language"))
 
     # Cleanup
-    print("\nTEST CLEANUP:")
+    print("\nCleanup:")
     print(delete_memory(memory_id))
