@@ -25,6 +25,10 @@ class ExtractionReport(BaseModel):
     task_title: Optional[str] = None
 
 
+def _clean_text(value: Optional[str]) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
 class InteractionExtractor:
     """Uses structured Gemini output to safely extract real events, projects, and tasks."""
 
@@ -52,26 +56,39 @@ class InteractionExtractor:
 
         actions: list[str] = []
 
-        if report.event_type and report.context_key:
-            logged = log_interaction(
-                event_type=report.event_type,
-                context_key=report.context_key,
-                metadata={"source": "interaction_extractor"},
-            )
-            if logged.get("status") == "success":
-                actions.append(f"event:{report.event_type}")
+        try:
+            event_type = _clean_text(report.event_type)
+            context_key = _clean_text(report.context_key)
+            if event_type and context_key:
+                logged = log_interaction(
+                    event_type=event_type,
+                    context_key=context_key,
+                    metadata={"source": "interaction_extractor"},
+                )
+                if logged.get("status") == "success":
+                    actions.append(f"event:{event_type}")
 
-        if report.project_name and report.project_update:
-            ProjectRepository.add_project_update(
-                project_name=report.project_name,
-                update_type="progress",
-                description=report.project_update,
-            )
-            actions.append(f"project:{report.project_name}")
+            project_name = _clean_text(report.project_name)
+            project_update = _clean_text(report.project_update)
+            if project_name and project_update:
+                ProjectRepository.add_project_update(
+                    project_name=project_name,
+                    update_type="progress",
+                    description=project_update,
+                )
+                actions.append(f"project:{project_name}")
 
-        if report.task_title:
-            TaskRepository.create_task(title=report.task_title)
-            actions.append(f"task:{report.task_title}")
+            task_title = _clean_text(report.task_title)
+            if task_title:
+                TaskRepository.create_task(title=task_title)
+                actions.append(f"task:{task_title}")
+        except Exception as error:
+            return {
+                "recorded": bool(actions),
+                "intent_type": report.intent_type,
+                "actions": actions,
+                "error": f"Recording partial/failed: {error}",
+            }
 
         return {
             "recorded": bool(actions),

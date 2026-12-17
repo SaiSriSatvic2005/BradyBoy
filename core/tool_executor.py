@@ -1,9 +1,11 @@
 from datetime import date, datetime
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
 from pydantic import ValidationError
 
+from core.safety import AuditLogger, SafetyPolicyEngine, redact_secrets
 from core.tool_registry import ToolRegistry
 
 
@@ -25,39 +27,95 @@ def to_json_safe(value: Any) -> Any:
 
 
 class ToolExecutor:
-    """Validates tool arguments and safely runs registered tools."""
+    """Validates tool arguments, enforces safety policy, logs audits, and runs tools."""
 
-    def __init__(self, registry: ToolRegistry):
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        safety: SafetyPolicyEngine | None = None,
+        audit_logger: AuditLogger | None = None,
+    ):
         self.registry = registry
+        self.safety = safety or SafetyPolicyEngine()
+        self.audit = audit_logger or AuditLogger()
 
-    def execute(self, tool_name: str, raw_args: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute(
+        self,
+        tool_name: str,
+        raw_args: dict[str, Any] | None = None,
+        approved: bool = False,
+    ) -> dict[str, Any]:
         spec = self.registry.get(tool_name)
         if spec is None:
-            return {
-                "success": False,
-                "error": f"Unknown or unauthorized tool: '{tool_name}'.",
-            }
+            error_msg = f"Unknown or unauthorized tool: '{tool_name}'."
+            self.audit.record(tool_name, "UNKNOWN", "blocked", raw_args, error_msg)
+            return {"success": False, "blocked": True, "error": error_msg}
 
-        args_dict = raw_args or {}
+        if raw_args is None:
+            args_dict: dict[str, Any] = {}
+        elif not isinstance(raw_args, dict):
+            error_msg = (
+                f"Invalid arguments for '{tool_name}': expected dict, "
+                f"got {type(raw_args).__name__}."
+            )
+            self.audit.record(tool_name, spec.risk_tier, "error", raw_args, error_msg)
+            return {"success": False, "error": error_msg}
+        else:
+            args_dict = raw_args
 
-        # 1. Validate arguments with Pydantic before touching real code
+        # 1. Validate arguments with Pydantic (always forbid hallucinated extras)
         try:
             validated_args = spec.args_schema.model_validate(args_dict, extra="forbid")
+            clean_args = validated_args.model_dump()
         except ValidationError as error:
+            error_msg = redact_secrets(f"Invalid arguments for '{tool_name}': {error}")
+            self.audit.record(tool_name, spec.risk_tier, "error", args_dict, error_msg)
+            return {"success": False, "error": error_msg}
+
+        # 2. Enforce 4-tier safety & secret-access rules
+        decision = self.safety.evaluate(
+            risk_tier=spec.risk_tier,
+            tool_name=tool_name,
+            args=clean_args,
+            approved=approved,
+            checks_paths=spec.checks_paths,
+        )
+
+        if decision.action == "BLOCK":
+            self.audit.record(tool_name, decision.risk_tier, "blocked", clean_args, decision.reason)
+            return {"success": False, "blocked": True, "error": decision.reason}
+
+        if decision.action == "REQUIRE_APPROVAL":
+            self.audit.record(
+                tool_name, decision.risk_tier, "approval_required", clean_args, decision.reason
+            )
             return {
                 "success": False,
-                "error": f"Invalid arguments for '{tool_name}': {error}",
+                "approval_required": True,
+                "tool": tool_name,
+                "args": to_json_safe(clean_args),
+                "reason": decision.reason,
             }
 
-        # 2. Execute and convert the output into JSON-safe primitives for Gemini
+        # 3. Execute handler with timing & audit telemetry
+        start = time.perf_counter()
         try:
-            raw_result = spec.handler(**validated_args.model_dump())
-            return {
-                "success": True,
-                "result": to_json_safe(raw_result),
-            }
+            raw_result = spec.handler(**clean_args)
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            safe_result = to_json_safe(raw_result)
+            self.audit.record(
+                tool_name,
+                spec.risk_tier,
+                "approved" if approved else "allowed",
+                clean_args,
+                "ok",
+                duration_ms=elapsed_ms,
+            )
+            return {"success": True, "result": safe_result}
         except Exception as error:
-            return {
-                "success": False,
-                "error": str(error),
-            }
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            safe_error = redact_secrets(str(error))
+            self.audit.record(
+                tool_name, spec.risk_tier, "error", clean_args, safe_error, duration_ms=elapsed_ms
+            )
+            return {"success": False, "error": safe_error}

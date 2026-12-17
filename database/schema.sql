@@ -162,3 +162,34 @@ CREATE TABLE IF NOT EXISTS session_summaries (
         REFERENCES sessions(id)
         ON DELETE CASCADE
 );
+
+
+-- ==========================================
+-- v0.7 SAFETY, AUDIT & REMINDERS TABLES
+-- ==========================================
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool_name TEXT NOT NULL,
+    risk_tier TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    args_summary TEXT,
+    outcome_summary TEXT,
+    duration_ms REAL DEFAULT 0.0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_tool_name
+    ON audit_logs(tool_name);
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    remind_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    triggered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminders_status
+    ON reminders(status);

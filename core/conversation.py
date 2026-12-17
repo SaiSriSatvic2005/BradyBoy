@@ -41,5 +41,11 @@ class ConversationManager:
     def get_contents(self) -> list[types.Content]:
         return list(self.contents)
 
+    def length(self) -> int:
+        return len(self.contents)
+
+    def truncate(self, length: int) -> None:
+        del self.contents[length:]
+
     def clear(self) -> None:
         self.contents.clear()

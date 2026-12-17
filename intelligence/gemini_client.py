@@ -36,22 +36,22 @@ class GeminiClient:
             config=config,
         )
 
-        def generate_json(
-            self,
-            prompt: str,
-            response_schema: type,
-            system_instruction: str = "",
-            model: str | None = None,
-        ) -> str:
-            """Ask Gemini to return strict JSON matching a Pydantic schema."""
-            config = types.GenerateContentConfig(
-                system_instruction=system_instruction or None,
-                response_mime_type="application/json",
-                response_schema=response_schema,
-            )
-            response = self._get_client().models.generate_content(
-                model=model or self.model,
-                contents=prompt,
-                config=config,
-            )
+    def generate_json(
+        self,
+        prompt: str,
+        response_schema: type,
+        system_instruction: str = "",
+        model: str | None = None,
+    ) -> str:
+        """Ask Gemini to return strict JSON matching a Pydantic schema."""
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction or None,
+            response_mime_type="application/json",
+            response_schema=response_schema,
+        )
+        response = self._get_client().models.generate_content(
+            model=model or self.model,
+            contents=prompt,
+            config=config,
+        )
         return response.text or "{}"

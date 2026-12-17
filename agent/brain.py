@@ -167,9 +167,9 @@ class BradyBrain:
         return "\n".join(lines)
 
     def chat(self, user_message: str) -> AgentTurnResult:
-        SessionRepository.append_message(self.session_id, "user", user_message)
         memory_summary = self.context_builder.build(user_message)
         turn = self.engine.run_turn(user_message, memory_summary=memory_summary)
+        SessionRepository.append_message(self.session_id, "user", user_message)
         SessionRepository.append_message(self.session_id, "model", turn.reply)
         return turn
 

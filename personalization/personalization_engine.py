@@ -1,7 +1,10 @@
 
 from personalization.preference_learner import generate_preference_proposals
 from personalization.personalization_policy import decide_personalization_action
-from personalization.pending_preference_manager import create_pending_preference
+from personalization.pending_preference_manager import (
+    create_pending_preference,
+    expire_pending_preferences,
+)
 from memory.memory_manager import save_memory
 
 
@@ -78,6 +81,9 @@ def process_preference(proposal, dry_run=False):
 
 def run_personalization(dry_run=False):
     """Runs the complete personalization pipeline."""
+
+    if not dry_run:
+        expire_pending_preferences()
 
     result = generate_preference_proposals()
 

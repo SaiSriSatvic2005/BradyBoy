@@ -115,7 +115,7 @@ class ProjectRepository:
         objective: str | None = None,
         technologies: str | None = None,
         current_progress: str | None = None,
-        status: str = "active",
+        status: str | None = None,
     ) -> int:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Project name cannot be empty.")
@@ -126,15 +126,15 @@ class ProjectRepository:
             conn.execute(
                 """
                 INSERT INTO projects (name, objective, technologies, current_progress, status)
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, COALESCE(?, 'active'))
                 ON CONFLICT(name) DO UPDATE SET
                     objective = COALESCE(excluded.objective, projects.objective),
                     technologies = COALESCE(excluded.technologies, projects.technologies),
                     current_progress = COALESCE(excluded.current_progress, projects.current_progress),
-                    status = COALESCE(excluded.status, projects.status),
+                    status = COALESCE(?, projects.status),
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                (clean_name, objective, technologies, current_progress, status),
+                (clean_name, objective, technologies, current_progress, status, status),
             )
             row = conn.execute(
                 "SELECT id FROM projects WHERE name = ?",

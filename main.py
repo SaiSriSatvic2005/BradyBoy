@@ -16,25 +16,28 @@ from personalization.personalization_engine import run_personalization
 # ==========================================
 
 def process_user_interaction(user_input, brain):
+    """Extract genuine interactions and return list of newly created pending preference IDs."""
     extracted = brain.extractor.extract_and_record(user_input)
     if not extracted.get("recorded"):
-        return None
+        return []
 
     print("\n[CONTEXT] Extracted:", ", ".join(extracted.get("actions", [])))
     result = run_personalization(dry_run=False)
     if result["status"] != "success":
         print("[PERSONALIZATION ERROR]", result)
-        return None
+        return []
 
+    new_pending_ids = []
     for outcome in result["outcomes"]:
         print("[PERSONALIZATION DECISION]", outcome["action"])
         if outcome["action"] == "AUTO_LEARN":
             print("[PERSONALIZATION] Preference learned.")
         elif outcome["action"] == "ASK_PERMISSION":
             pending_result = outcome.get("pending_result", {})
-            if pending_result.get("status") in {"success", "already_pending"}:
-                return pending_result["pending_id"]
-    return None
+            # Only surface newly created proposals here; already_pending proposals are not re-nagged
+            if pending_result.get("status") == "success":
+                new_pending_ids.append(pending_result["pending_id"])
+    return new_pending_ids
 
 # ==========================================
 # 2. PENDING PREFERENCE WORKFLOW
@@ -145,11 +148,13 @@ def run_brady():
             if confirmation_result in {"resolved", "deferred"}:
                 continue
 
-        new_pending_id = process_user_interaction(user_input, brain)
-        if new_pending_id is not None:
-            active_pending_id = new_pending_id
-            if not show_preference_request(active_pending_id):
-                active_pending_id = None
+        new_pending_ids = process_user_interaction(user_input, brain)
+        if new_pending_ids:
+            pending_ids.extend(new_pending_ids)
+            if active_pending_id is None:
+                active_pending_id = pending_ids.pop(0)
+                if not show_preference_request(active_pending_id):
+                    active_pending_id = None
 
         try:
             turn = brain.chat(user_input)

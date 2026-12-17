@@ -33,13 +33,24 @@ def create_pending_preference(
         connection = get_connection()
         cursor = connection.cursor()
 
+        now = datetime.now(timezone.utc).isoformat()
+
+        # Clear stale expired proposals first so they never block new proposals
+        cursor.execute("""
+            UPDATE pending_preferences
+            SET status = 'expired'
+            WHERE status = 'pending'
+            AND expires_at <= ?
+        """, (now,))
+
         cursor.execute("""
             SELECT id
             FROM pending_preferences
             WHERE event_type = ?
             AND context_key = ?
             AND status = 'pending'
-        """, (event_type.strip(), context_key.strip()))
+            AND expires_at > ?
+        """, (event_type.strip(), context_key.strip(), now))
 
         existing = cursor.fetchone()
 

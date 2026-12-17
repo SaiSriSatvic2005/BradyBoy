@@ -4,6 +4,8 @@ from typing import Any, Callable
 from google.genai import types
 from pydantic import BaseModel, ConfigDict
 
+from core.safety import VALID_RISK_TIERS
+
 
 class ToolArgs(BaseModel):
     """Base schema for all tool arguments; rejects unknown fields from Gemini."""
@@ -23,7 +25,8 @@ class ToolSpec:
     description: str
     handler: Callable[..., Any]
     args_schema: type[BaseModel] = EmptyArgs
-    risk_tier: str = "SAFE_READ"  # SAFE_READ | REVERSIBLE_WRITE | SENSITIVE
+    risk_tier: str = "SAFE_READ"  # SAFE_READ | REVERSIBLE_WRITE | EXTERNAL_OR_OS | SENSITIVE | FORBIDDEN
+    checks_paths: bool = False
 
 
 class ToolRegistry:
@@ -39,9 +42,15 @@ class ToolRegistry:
         handler: Callable[..., Any],
         args_schema: type[BaseModel] = EmptyArgs,
         risk_tier: str = "SAFE_READ",
+        checks_paths: bool = False,
     ) -> None:
         if name in self._tools:
             raise ValueError(f"Tool '{name}' is already registered.")
+        if risk_tier not in VALID_RISK_TIERS:
+            raise ValueError(
+                f"Invalid risk_tier '{risk_tier}' for tool '{name}'. "
+                f"Expected one of {sorted(VALID_RISK_TIERS)}."
+            )
 
         self._tools[name] = ToolSpec(
             name=name,
@@ -49,6 +58,7 @@ class ToolRegistry:
             handler=handler,
             args_schema=args_schema,
             risk_tier=risk_tier,
+            checks_paths=checks_paths,
         )
 
     def get(self, name: str) -> ToolSpec | None:

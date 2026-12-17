@@ -24,7 +24,7 @@ def decide_personalization_action(
     ask the user, or ignore an interaction pattern.
     """
 
-    if not isinstance(occurrences, int) or occurrences < 0:
+    if isinstance(occurrences, bool) or not isinstance(occurrences, int) or occurrences < 0:
         return {
             "action": "REJECT",
             "reason": "Invalid occurrence count."

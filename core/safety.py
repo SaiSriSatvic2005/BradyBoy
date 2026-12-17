@@ -1,0 +1,221 @@
+import json
+import re
+import sqlite3
+import warnings
+from dataclasses import dataclass
+from typing import Any
+
+from config.settings import settings
+from memory.database import get_connection
+
+
+VALID_RISK_TIERS = {
+    "SAFE_READ",
+    "REVERSIBLE_WRITE",
+    "EXTERNAL_OR_OS",
+    "SENSITIVE",
+    "FORBIDDEN",
+}
+
+FORBIDDEN_PATH_TOKENS = (
+    ".env",
+    ".ssh",
+    "id_rsa",
+    ".git/config",
+    ".git\\config",
+    "credentials",
+)
+
+PATH_ARG_KEYS = {
+    "path",
+    "file",
+    "file_path",
+    "filepath",
+    "dir",
+    "directory",
+    "folder",
+    "src",
+    "dst",
+    "source",
+    "target",
+    "url",
+}
+
+SECRET_PATTERNS = (
+    re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
+    re.compile(r"sk-[0-9A-Za-z]{16,}"),
+    re.compile(r"(Bearer\s+)[0-9A-Za-z._\-]{12,}", re.IGNORECASE),
+    # Quoted secret assignments or JSON values, e.g. GEMINI_API_KEY="abc" or "password": "abc"
+    re.compile(
+        r'(["\']?(?:gemini_api_key|api_key|password|secret|token)["\']?\s*[:=]\s*)(["\'])([^"\']+)\2',
+        re.IGNORECASE,
+    ),
+    # Unquoted secret assignments, e.g. password=abc or GEMINI_API_KEY=abc
+    re.compile(
+        r'(\b(?:gemini_api_key|api_key|password|secret|token)\s*[:=]\s*)([^\s,;}"\']+)',
+        re.IGNORECASE,
+    ),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask API keys, bearer tokens, and passwords (quoted, unquoted, or JSON) safely."""
+    if not isinstance(text, str) or not text:
+        return text
+
+    redacted = text
+    if settings.gemini_api_key and len(settings.gemini_api_key) >= 8:
+        redacted = redacted.replace(settings.gemini_api_key, "[REDACTED_SECRET]")
+
+    for pattern in SECRET_PATTERNS:
+        if pattern.groups == 3:
+            redacted = pattern.sub(r"\1\2[REDACTED_SECRET]\2", redacted)
+        elif pattern.groups == 2:
+            redacted = pattern.sub(r"\1[REDACTED_SECRET]", redacted)
+        elif pattern.groups == 1:
+            redacted = pattern.sub(r"\1[REDACTED_SECRET]", redacted)
+        else:
+            redacted = pattern.sub("[REDACTED_SECRET]", redacted)
+
+    return redacted
+
+
+def redact_value(value: Any) -> Any:
+    """Recursively redact sensitive keys and string values before serialization."""
+    sensitive_keys = {"password", "secret", "token", "api_key", "gemini_api_key"}
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        cleaned = {}
+        for k, v in value.items():
+            if str(k).lower() in sensitive_keys and isinstance(v, str) and v:
+                cleaned[k] = "[REDACTED_SECRET]"
+            else:
+                cleaned[k] = redact_value(v)
+        return cleaned
+    if isinstance(value, (list, tuple, set)):
+        return [redact_value(item) for item in value]
+    return value
+
+
+def _iter_strings(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _iter_strings(v)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def has_forbidden_argument(args: dict[str, Any], checks_paths: bool = False) -> str | None:
+    """Detect protected file/path access only on path tools or path-like argument keys."""
+    for key, raw_val in args.items():
+        if not checks_paths and str(key).lower() not in PATH_ARG_KEYS:
+            continue
+        for text in _iter_strings(raw_val):
+            lowered = text.strip().lower()
+            for token in FORBIDDEN_PATH_TOKENS:
+                if token in lowered:
+                    return f"Access to protected resource '{token}' is forbidden."
+            if ".." in lowered.replace("\\", "/").split("/"):
+                return "Parent directory traversal ('..') is forbidden."
+    return None
+
+
+@dataclass(frozen=True)
+class SafetyDecision:
+    action: str  # ALLOW | REQUIRE_APPROVAL | BLOCK
+    risk_tier: str
+    reason: str
+
+
+class SafetyPolicyEngine:
+    """Evaluates 4-tier tool risk rules and hard security boundaries (fail-closed)."""
+
+    APPROVAL_TIERS = {"EXTERNAL_OR_OS", "SENSITIVE"}
+
+    def evaluate(
+        self,
+        risk_tier: str,
+        tool_name: str,
+        args: dict[str, Any],
+        approved: bool = False,
+        checks_paths: bool = False,
+    ) -> SafetyDecision:
+        # Fail closed on unrecognized or mistyped risk tiers
+        if risk_tier not in VALID_RISK_TIERS:
+            return SafetyDecision(
+                action="BLOCK",
+                risk_tier="FORBIDDEN",
+                reason=f"Unknown risk_tier '{risk_tier}' for tool '{tool_name}' blocked by fail-closed policy.",
+            )
+
+        # Tier 3: Hard block regardless of approval flag
+        if risk_tier == "FORBIDDEN":
+            return SafetyDecision(
+                action="BLOCK",
+                risk_tier=risk_tier,
+                reason=f"Tool '{tool_name}' is permanently forbidden by safety policy.",
+            )
+
+        forbidden_reason = has_forbidden_argument(args, checks_paths=checks_paths)
+        if forbidden_reason:
+            return SafetyDecision(
+                action="BLOCK",
+                risk_tier="FORBIDDEN",
+                reason=forbidden_reason,
+            )
+
+        # Tier 2: Sensitive / OS / External side effects require explicit user approval
+        if risk_tier in self.APPROVAL_TIERS and not approved:
+            return SafetyDecision(
+                action="REQUIRE_APPROVAL",
+                risk_tier=risk_tier,
+                reason=f"Tool '{tool_name}' requires explicit user approval before execution.",
+            )
+
+        # Tier 0 & Tier 1 (or explicitly approved Tier 2)
+        return SafetyDecision(
+            action="ALLOW",
+            risk_tier=risk_tier,
+            reason="Permitted by safety policy.",
+        )
+
+
+class AuditLogger:
+    """Persists redacted tool execution & safety events to SQLite audit_logs."""
+
+    def record(
+        self,
+        tool_name: str,
+        risk_tier: str,
+        decision: str,
+        args: Any = None,
+        outcome: Any = None,
+        duration_ms: float = 0.0,
+    ) -> None:
+        args_text = redact_secrets(json.dumps(redact_value(args), default=str))[:500]
+        outcome_text = redact_secrets(json.dumps(redact_value(outcome), default=str))[:500]
+
+        connection = None
+        try:
+            connection = get_connection()
+            connection.execute(
+                """
+                INSERT INTO audit_logs (
+                    tool_name, risk_tier, decision, args_summary, outcome_summary, duration_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (tool_name, risk_tier, decision, args_text, outcome_text, round(duration_ms, 2)),
+            )
+            connection.commit()
+        except sqlite3.Error as error:
+            if connection:
+                connection.rollback()
+            warnings.warn(f"AuditLogger failed to record '{tool_name}': {error}", RuntimeWarning)
+        finally:
+            if connection:
+                connection.close()

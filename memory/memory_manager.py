@@ -141,16 +141,18 @@ def save_memory_with_cursor(
             "message": "This memory already exists."
         }
 
-    # Insert the new memory
+    # Insert the new memory (explicit timestamps guarantee non-NULL on ALTER-migrated DBs)
     cursor.execute("""
         INSERT INTO memories (
             category,
             content,
             source,
             confidence,
-            memory_key
+            memory_key,
+            created_at,
+            updated_at
         )
-        VALUES (?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
     """, (category, content, source, confidence, memory_key))
 
     return {

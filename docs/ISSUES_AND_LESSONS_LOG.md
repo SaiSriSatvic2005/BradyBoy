@@ -73,8 +73,63 @@
 - **What went wrong:** Rejected proposals left old `interaction_events` in place, causing immediate re-proposals.
 - **Fix:** Added a 7-day rejection cooldown check (`status = 'recently_rejected'`). Verified by `test_rejected_preference_does_not_nag_user_again`.
 
+### ISSUE-13 — `GeminiClient.generate_json` Accidentally Nested Inside `generate` (`Fixed in intelligence/gemini_client.py`)
+- **File:** `intelligence/gemini_client.py`
+- **What went wrong:** `def generate_json(...)` was indented inside `def generate(...)`, so `hasattr(GeminiClient, "generate_json")` was `False` and live extraction failed silently inside `InteractionExtractor`.
+- **Fix:** Unindented `generate_json` to class level and added `test_gemini_client_exposes_generate_json`.
+
+### ISSUE-14 — Unhandled `ValueError` on Whitespace LLM Extraction Output (`Fixed in intelligence/interaction_extractor.py`)
+- **File:** `intelligence/interaction_extractor.py`
+- **What went wrong:** DB writes ran outside `try/except`, and `"   "` passed truthiness checks before failing repository validation.
+- **Fix:** Trimmed extracted fields with `_clean_text()`, skipped blank strings, and wrapped DB persistence in `try/except`.
+
+### ISSUE-15 — Live DB Missing `v0.7` Tables & Silent `AuditLogger` Failures (`Fixed in core/safety.py & live DB`)
+- **Files:** `core/safety.py`, `database/migrations/migrate_v07_safety.py`, `database/brady_memory.db`
+- **What went wrong:** `AuditLogger.record()` silently swallowed `sqlite3.Error`, hiding that `audit_logs` hadn't been migrated to `brady_memory.db` yet.
+- **Fix:** `AuditLogger.record()` now emits a `RuntimeWarning` on SQLite failures, and `migrate_v07_safety` was safely applied after `.backup()`.
+
+### ISSUE-16 — `redact_secrets()` Missed Quoted & JSON-Serialized Secrets (`Fixed in core/safety.py`)
+- **File:** `core/safety.py`
+- **What went wrong:** `SECRET_PATTERNS` excluded quotes, leaving `GEMINI_API_KEY="secret"` and `{"password": "secret"}` unredacted.
+- **Fix:** Added quoted & JSON-aware regex patterns plus recursive `redact_value()` before serialization.
+
+### ISSUE-17 — Fail-Open `risk_tier` Validation (`Fixed in core/safety.py & core/tool_registry.py`)
+- **Files:** `core/safety.py`, `core/tool_registry.py`
+- **What went wrong:** Mistyped `risk_tier` values fell through to `ALLOW`.
+- **Fix:** Validated `risk_tier` against `VALID_RISK_TIERS` at registration time and made `SafetyPolicyEngine.evaluate()` fail closed (`BLOCK`) on unknown tiers.
+
+### ISSUE-18 — False-Positive Path Blocking on Non-File Tool Arguments (`Fixed in core/safety.py & core/tool_registry.py`)
+- **Files:** `core/safety.py`, `core/tool_registry.py`
+- **What went wrong:** Substring checks like `"credentials"` blocked non-file tools such as `manage_task(title="Rotate credentials")`.
+- **Fix:** Scoped `has_forbidden_argument()` to tools marked `checks_paths=True` or path-named argument keys (`path`, `file`, `dir`, `url`, etc.).
+
+### ISSUE-19 — `ToolExecutor.execute()` Accepted Falsy Non-Dict `raw_args` (`Fixed in core/tool_executor.py`)
+- **File:** `core/tool_executor.py`
+- **What went wrong:** `raw_args or {}` coerced `[]` into `{}` instead of rejecting non-dict input.
+- **Fix:** Explicitly checked `raw_args is None` and rejected non-dict inputs with a clear error.
+
+### ISSUE-20 — `ALTER TABLE`-Migrated `memories` Rows Stored `NULL` Timestamps (`Fixed in memory/memory_manager.py`)
+- **Files:** `memory/memory_manager.py`, `database/brady_memory.db`
+- **What went wrong:** `save_memory_with_cursor()` omitted `created_at` and `updated_at`, relying on schema `DEFAULT CURRENT_TIMESTAMP` which SQLite `ALTER TABLE ADD COLUMN` cannot attach to legacy tables.
+- **Fix:** Explicitly passed `CURRENT_TIMESTAMP` in `INSERT INTO memories (...)`, and ran `migrate_timestamps` to backfill legacy NULL timestamps safely.
+
+### ISSUE-21 — Failed LLM Calls Corrupted Turn Alternation (`Fixed in core/agent.py, core/conversation.py & agent/brain.py`)
+- **Files:** `core/conversation.py`, `core/agent.py`, `agent/brain.py`
+- **What went wrong:** Failed `llm.generate()` calls left an orphan `"user"` turn in `ConversationManager` and SQLite `messages`.
+- **Fix:** Added `ConversationManager.truncate()` rollback on exception in `AgentEngine.run_turn()`, and persisted user/model messages in `BradyBrain.chat()` only after `run_turn()` succeeds.
+
+### ISSUE-22 — Expired `pending_preferences` Blocked New Proposals & `already_pending` Nagged (`Fixed in pending_preference_manager.py, personalization_engine.py & main.py`)
+- **Files:** `personalization/pending_preference_manager.py`, `personalization/personalization_engine.py`, `main.py`
+- **Fix:** `create_pending_preference()` and `run_personalization()` now expire stale rows first; `main.py` queues all newly created `"success"` proposals without re-nagging deferred `"already_pending"` items.
+
+### ISSUE-23 — Minor Fixes: Project Status Overwrite, Bool `occurrences`, Outdated Table Check (`Fixed`)
+- **Files:** `memory/repositories.py`, `personalization/personalization_policy.py`, `tests/test_db_smoke.py`, `tests/memory_test.py`
+- **Fix:** `upsert_project(status=None)` preserves `"completed"`/`"paused"` statuses during `add_project_update()`; `decide_personalization_action()` rejects boolean `occurrences`; `test_db_smoke.py` & `memory_test.py` updated to all 16 schema tables + `migrate_v07_safety` test.
+
 ---
 
 ## Open Issues (Scheduled in Upcoming Sessions)
 
-_No open issues currently! All discovered bugs from `v0.5`–`v0.6` are resolved and covered by `pytest`._
+### ISSUE-24 — Tier-2 `approval_required` Pause/Resume Flow in `AgentEngine` (`Open — Target: Session 7 Step 2`)
+- **Files:** `core/agent.py`, `agent/brain.py`, `main.py`
+- **Status:** `ToolExecutor` returns `{"success": False, "approval_required": True, ...}` for Tier-2 (`EXTERNAL_OR_OS` / `SENSITIVE`) tools, and `AgentEngine` does not yet pause mid-turn to ask the user and resume with `approved=True`. This is the exact focus of **Session 7, Step 2**.

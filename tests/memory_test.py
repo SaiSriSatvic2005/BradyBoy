@@ -33,7 +33,12 @@ def verify_database():
             "constraints",
             "interaction_events",
             "pending_memory_actions",
-            "pending_preferences"
+            "pending_preferences",
+            "sessions",
+            "messages",
+            "session_summaries",
+            "audit_logs",
+            "reminders",
         }
 
         missing = required_tables - set(tables)
