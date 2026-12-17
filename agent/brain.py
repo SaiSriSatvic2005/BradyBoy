@@ -1,14 +1,18 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
 
+from google.genai import types
 from pydantic import Field
 
 from config.settings import settings
 from core.agent import AgentEngine, AgentTurnResult
 from core.tool_executor import ToolExecutor
 from core.tool_registry import ToolArgs, ToolRegistry
+from intelligence.context_builder import ContextBuilder
 from intelligence.gemini_client import GeminiClient
+from intelligence.interaction_extractor import InteractionExtractor
 from memory.memory_manager import process_memory_proposal, retrieve_memory
+from memory.repositories import ProjectRepository, SessionRepository, TaskRepository
 
 
 class SearchMemoryArgs(ToolArgs):
@@ -33,6 +37,13 @@ class SaveMemoryArgs(ToolArgs):
     )
 
 
+class ManageTaskArgs(ToolArgs):
+    action: Literal["create", "complete"] = Field(..., description="Create or complete a task")
+    title: Optional[str] = Field(default=None, description="Task title (required for create)")
+    task_id: Optional[int] = Field(default=None, description="Task ID (required for complete)")
+    deadline: Optional[str] = Field(default=None, description="Optional deadline text")
+
+
 def _get_time() -> str:
     return datetime.now().strftime("%I:%M:%S %p")
 
@@ -46,31 +57,50 @@ def _list_project_files() -> list[str]:
     )
 
 
+def _list_projects_and_tasks() -> dict[str, Any]:
+    return {
+        "projects": ProjectRepository.list_projects(status="active"),
+        "pending_tasks": TaskRepository.list_tasks(status="pending"),
+    }
+
+
+def _manage_task(
+    action: str,
+    title: str | None = None,
+    task_id: int | None = None,
+    deadline: str | None = None,
+) -> dict[str, Any]:
+    if action == "create":
+        if not title:
+            return {"success": False, "error": "Task title is required to create a task."}
+        new_id = TaskRepository.create_task(title=title, deadline=deadline)
+        return {"success": True, "task_id": new_id}
+
+    if task_id is None:
+        return {"success": False, "error": "task_id is required to complete a task."}
+    updated = TaskRepository.update_task_status(task_id=task_id, status="completed")
+    return {"success": updated, "task_id": task_id}
+
+
 def _build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
 
+    registry.register("get_time", "Returns the current system time.", _get_time)
     registry.register(
-        name="get_time",
-        description="Returns the current system time.",
-        handler=_get_time,
+        "list_files",
+        "Lists top-level files and folders in the Brady project.",
+        _list_project_files,
     )
     registry.register(
-        name="list_files",
-        description="Lists top-level files and folders in the Brady project.",
-        handler=_list_project_files,
-    )
-    registry.register(
-        name="search_memories",
-        description="Searches Brady's saved long-term memories by optional category or keyword.",
-        handler=lambda category=None, keyword=None: retrieve_memory(
-            category=category, keyword=keyword
-        ),
+        "search_memories",
+        "Searches Brady's saved long-term memories by optional category or keyword.",
+        lambda category=None, keyword=None: retrieve_memory(category=category, keyword=keyword),
         args_schema=SearchMemoryArgs,
     )
     registry.register(
-        name="save_user_memory",
-        description="Proposes saving a new user fact or preference through Brady's memory policy.",
-        handler=lambda category, content, sensitivity="non_sensitive", memory_key=None: process_memory_proposal(
+        "save_user_memory",
+        "Proposes saving a new user fact or preference through Brady's memory policy.",
+        lambda category, content, sensitivity="non_sensitive", memory_key=None: process_memory_proposal(
             category=category,
             content=content,
             source="assistant_tool",
@@ -82,14 +112,26 @@ def _build_default_registry() -> ToolRegistry:
         args_schema=SaveMemoryArgs,
         risk_tier="REVERSIBLE_WRITE",
     )
+    registry.register(
+        "list_projects_and_tasks",
+        "Lists active projects and pending tasks so Brady can continue ongoing work.",
+        _list_projects_and_tasks,
+    )
+    registry.register(
+        "manage_task",
+        "Creates a new task or marks an existing pending task as completed.",
+        _manage_task,
+        args_schema=ManageTaskArgs,
+        risk_tier="REVERSIBLE_WRITE",
+    )
 
     return registry
 
 
 class BradyBrain:
-    """High-level facade connecting Gemini, typed tools, and SQLite memory."""
+    """High-level facade connecting Gemini, typed tools, sessions, and hybrid memory."""
 
-    def __init__(self, llm_client: Any | None = None):
+    def __init__(self, llm_client: Any | None = None, session_title: str | None = None):
         self.llm = llm_client or GeminiClient()
         self.registry = _build_default_registry()
         self.executor = ToolExecutor(self.registry)
@@ -98,13 +140,65 @@ class BradyBrain:
             registry=self.registry,
             executor=self.executor,
         )
+        self.context_builder = ContextBuilder()
+        self.extractor = InteractionExtractor(self.llm)
+        self.session_id = SessionRepository.create_session(title=session_title)
 
-    def _load_memory_summary(self, limit: int = 20) -> str:
-        rows = retrieve_memory()[:limit]
-        if not rows:
-            return ""
-        return "\n".join(f"- [{row['category']}] {row['content']}" for row in rows)
+    def get_startup_briefing(self) -> str:
+        """Return a short proactive greeting if prior context exists."""
+        lines: list[str] = []
+        projects = ProjectRepository.list_projects(status="active")[:2]
+        tasks = TaskRepository.list_tasks(status="pending")[:3]
+        summaries = SessionRepository.get_recent_summaries(limit=1)
+
+        if projects:
+            lines.append(
+                "Active project(s): "
+                + ", ".join(f"{p['name']} ({p.get('current_progress') or 'active'})" for p in projects)
+            )
+        if tasks:
+            lines.append(
+                "Pending task(s): "
+                + ", ".join(f"[#{t['id']}] {t['title']}" for t in tasks)
+            )
+        if summaries:
+            lines.append(f"Last session: {summaries[0]['summary']}")
+
+        return "\n".join(lines)
 
     def chat(self, user_message: str) -> AgentTurnResult:
-        memory_summary = self._load_memory_summary()
-        return self.engine.run_turn(user_message, memory_summary=memory_summary)
+        SessionRepository.append_message(self.session_id, "user", user_message)
+        memory_summary = self.context_builder.build(user_message)
+        turn = self.engine.run_turn(user_message, memory_summary=memory_summary)
+        SessionRepository.append_message(self.session_id, "model", turn.reply)
+        return turn
+
+    def end_session(self, use_llm: bool = True) -> str | None:
+        """Summarize and persist the current session for future cross-session recall."""
+        messages = SessionRepository.get_session_messages(self.session_id)
+        if not messages:
+            return None
+
+        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in messages[-12:])
+        summary = ""
+
+        if use_llm:
+            try:
+                prompt = (
+                    "Summarize what the user worked on and any decisions/next steps "
+                    "in 1-2 concise sentences:\n\n" + transcript
+                )
+                resp = self.llm.generate(
+                    contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
+                    system_instruction="Write a factual 1-2 sentence session summary.",
+                )
+                summary = (getattr(resp, "text", None) or "").strip()
+            except Exception:
+                summary = ""
+
+        if not summary:
+            user_msgs = [m["content"] for m in messages if m["role"] == "user"]
+            summary = "User discussed: " + "; ".join(msg[:80] for msg in user_msgs[-3:])
+
+        SessionRepository.upsert_session_summary(self.session_id, summary)
+        return summary

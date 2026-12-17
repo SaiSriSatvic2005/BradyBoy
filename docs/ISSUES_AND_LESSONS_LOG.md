@@ -64,16 +64,17 @@
 - **Files:** `agent/brain.py`, `main.py`
 - **Fix:** `BradyBrain` injects active SQLite memories into Gemini's system prompt and exposes policy-gated `search_memories` and `save_user_memory` tools. Verified by `tests/test_brain_integration.py` (25 total tests passing).
 
+### ISSUE-07 — Missing Migration Scripts for 7 Domain Tables (`Fixed in database/migrations/migrate_v06_context.py`)
+- **Files:** `database/schema.sql`, `database/migrations/migrate_v06_context.py`
+- **Fix:** Added an idempotent migration script driven directly from `schema.sql` (`CREATE TABLE IF NOT EXISTS`) covering all 7 domain tables plus `sessions`, `messages`, and `session_summaries`. Verified by `test_v06_migration_preserves_existing_data`.
+
+### ISSUE-10 — Rejected Preference Proposals Re-Trigger Immediately ("Nag Bug") (`Fixed in personalization/pending_preference_manager.py`)
+- **File:** `personalization/pending_preference_manager.py` (`create_pending_preference`)
+- **What went wrong:** Rejected proposals left old `interaction_events` in place, causing immediate re-proposals.
+- **Fix:** Added a 7-day rejection cooldown check (`status = 'recently_rejected'`). Verified by `test_rejected_preference_does_not_nag_user_again`.
+
 ---
 
 ## Open Issues (Scheduled in Upcoming Sessions)
 
-### ISSUE-07 — Missing Migration Scripts for 7 Domain Tables (`Open — Target: v0.6`)
-- **Folder:** `database/migrations/`
-- **What's wrong:** `people`, `relationships`, `projects`, `project_updates`, `tasks`, `routines`, and `constraints` exist in `database/schema.sql` and `database/brady_memory.db`, but no incremental migration script in `database/migrations/` creates them if upgrading an older DB without running `schema.sql`.
-- **Planned Fix:** Add an idempotent migration script + unified migration runner (`database/migrations/runner.py`).
-
-### ISSUE-10 — Rejected Preference Proposals Re-Trigger Immediately ("Nag Bug") (`Open — Target: v0.6`)
-- **File:** `personalization/pending_preference_manager.py` (`create_pending_preference`)
-- **What's wrong:** Even after a user rejects a pending preference (`status = 'rejected'`), the old `interaction_events` remain in the DB and `create_pending_preference` only checks `WHERE status = 'pending'`. Running `run_personalization()` again immediately re-proposes the rejected preference.
-- **Planned Fix:** Check recent `'rejected'` proposals (or cooldown / dismissal tracking) before creating a duplicate proposal.
+_No open issues currently! All discovered bugs from `v0.5`–`v0.6` are resolved and covered by `pytest`._

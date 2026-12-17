@@ -1,0 +1,278 @@
+from typing import Any
+from memory.database import get_connection
+
+
+class SessionRepository:
+    """Manages persistent conversation sessions, messages, and summaries."""
+
+    @staticmethod
+    def create_session(title: str | None = None) -> int:
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                "INSERT INTO sessions (title) VALUES (?)",
+                (title.strip() if title else None,),
+            )
+            conn.commit()
+            return cursor.lastrowid
+        finally:
+            conn.close()
+
+    @staticmethod
+    def append_message(session_id: int, role: str, content: str) -> int:
+        if role not in {"user", "model"}:
+            raise ValueError("Role must be 'user' or 'model'.")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Message content cannot be empty.")
+
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO messages (session_id, role, content)
+                VALUES (?, ?, ?)
+                """,
+                (session_id, role, content.strip()),
+            )
+            conn.execute(
+                "UPDATE sessions SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (session_id,),
+            )
+            conn.commit()
+            return cursor.lastrowid
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_session_messages(session_id: int, limit: int = 50) -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, role, content, created_at
+                FROM messages
+                WHERE session_id = ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def upsert_session_summary(session_id: int, summary: str) -> None:
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError("Summary cannot be empty.")
+
+        conn = get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO session_summaries (session_id, summary)
+                VALUES (?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    summary = excluded.summary,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (session_id, summary.strip()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_recent_summaries(limit: int = 5) -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    s.id AS session_id,
+                    s.title,
+                    s.last_active_at,
+                    ss.summary,
+                    ss.updated_at
+                FROM session_summaries ss
+                JOIN sessions s ON s.id = ss.session_id
+                ORDER BY s.last_active_at DESC, s.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
+class ProjectRepository:
+    """Manages active projects and chronological progress updates."""
+
+    @staticmethod
+    def upsert_project(
+        name: str,
+        objective: str | None = None,
+        technologies: str | None = None,
+        current_progress: str | None = None,
+        status: str = "active",
+    ) -> int:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Project name cannot be empty.")
+        clean_name = name.strip()
+
+        conn = get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO projects (name, objective, technologies, current_progress, status)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    objective = COALESCE(excluded.objective, projects.objective),
+                    technologies = COALESCE(excluded.technologies, projects.technologies),
+                    current_progress = COALESCE(excluded.current_progress, projects.current_progress),
+                    status = COALESCE(excluded.status, projects.status),
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (clean_name, objective, technologies, current_progress, status),
+            )
+            row = conn.execute(
+                "SELECT id FROM projects WHERE name = ?",
+                (clean_name,),
+            ).fetchone()
+            conn.commit()
+            return row["id"]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def add_project_update(project_name: str, update_type: str, description: str) -> dict[str, Any]:
+        project_id = ProjectRepository.upsert_project(project_name)
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO project_updates (project_id, update_type, description)
+                VALUES (?, ?, ?)
+                """,
+                (project_id, update_type.strip(), description.strip()),
+            )
+            conn.execute(
+                """
+                UPDATE projects
+                SET current_progress = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (description.strip(), project_id),
+            )
+            conn.commit()
+            return {"success": True, "project_id": project_id, "update_id": cursor.lastrowid}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def list_projects(status: str = "active") -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, name, objective, technologies, status, current_progress, updated_at
+                FROM projects
+                WHERE status = ?
+                ORDER BY updated_at DESC, id DESC
+                """,
+                (status,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_recent_project_updates(limit: int = 10) -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    p.name AS project_name,
+                    pu.update_type,
+                    pu.description,
+                    pu.created_at
+                FROM project_updates pu
+                JOIN projects p ON p.id = pu.project_id
+                ORDER BY pu.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
+class TaskRepository:
+    """Manages user tasks and status transitions."""
+
+    VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
+
+    @staticmethod
+    def create_task(
+        title: str,
+        description: str | None = None,
+        deadline: str | None = None,
+    ) -> int:
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Task title cannot be empty.")
+
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                "INSERT INTO tasks (title, description, deadline) VALUES (?, ?, ?)",
+                (title.strip(), description, deadline),
+            )
+            conn.commit()
+            return cursor.lastrowid
+        finally:
+            conn.close()
+
+    @staticmethod
+    def list_tasks(status: str | None = "pending") -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            if status is None:
+                rows = conn.execute(
+                    "SELECT id, title, description, deadline, status, updated_at FROM tasks ORDER BY id DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, title, description, deadline, status, updated_at
+                    FROM tasks
+                    WHERE status = ?
+                    ORDER BY id DESC
+                    """,
+                    (status,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def update_task_status(task_id: int, status: str) -> bool:
+        if status not in TaskRepository.VALID_STATUSES:
+            raise ValueError(f"Invalid task status: {status}")
+
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (status, task_id),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+        finally:
+            conn.close()

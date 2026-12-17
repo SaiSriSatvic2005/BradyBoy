@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 
 from agent.brain import BradyBrain
 from memory.database import get_connection
-from personalization.interaction_logger import log_interaction
+
 from personalization.pending_preference_manager import (
     get_pending_preference,
     resolve_pending_preference,
@@ -15,24 +15,26 @@ from personalization.personalization_engine import run_personalization
 # 1. INTERACTION CLASSIFICATION
 # ==========================================
 
-def detect_interaction_event(user_input):
-    """Detects explicit commit-message requests after a completed milestone."""
-    text = user_input.lower()
+def process_user_interaction(user_input, brain):
+    extracted = brain.extractor.extract_and_record(user_input)
+    if not extracted.get("recorded"):
+        return None
 
-    commit_phrases = ["commit message", "git commit", "commit msg"]
-    milestone_phrases = [
-        "completed", "finished", "implemented", "fixed",
-        "built", "successfully", "done", "working",
-    ]
+    print("\n[CONTEXT] Extracted:", ", ".join(extracted.get("actions", [])))
+    result = run_personalization(dry_run=False)
+    if result["status"] != "success":
+        print("[PERSONALIZATION ERROR]", result)
+        return None
 
-    if any(p in text for p in commit_phrases) and any(p in text for p in milestone_phrases):
-        return {
-            "event_type": "requested_commit_message",
-            "context_key": "successful_development_milestone",
-            "metadata": {"source": "development_workflow", "explicit_request": True},
-        }
+    for outcome in result["outcomes"]:
+        print("[PERSONALIZATION DECISION]", outcome["action"])
+        if outcome["action"] == "AUTO_LEARN":
+            print("[PERSONALIZATION] Preference learned.")
+        elif outcome["action"] == "ASK_PERMISSION":
+            pending_result = outcome.get("pending_result", {})
+            if pending_result.get("status") in {"success", "already_pending"}:
+                return pending_result["pending_id"]
     return None
-
 
 # ==========================================
 # 2. PENDING PREFERENCE WORKFLOW
@@ -58,37 +60,6 @@ def load_pending_preference_ids():
     finally:
         if connection:
             connection.close()
-
-
-def process_user_interaction(user_input):
-    event = detect_interaction_event(user_input)
-    if not event:
-        return None
-
-    logged = log_interaction(
-        event_type=event["event_type"],
-        context_key=event["context_key"],
-        metadata=event["metadata"],
-    )
-    if logged["status"] != "success":
-        print("[PERSONALIZATION ERROR]", logged)
-        return None
-
-    print("\n[PERSONALIZATION] Interaction recorded:", logged["event_id"])
-    result = run_personalization(dry_run=False)
-    if result["status"] != "success":
-        print("[PERSONALIZATION ERROR]", result)
-        return None
-
-    for outcome in result["outcomes"]:
-        print("[PERSONALIZATION DECISION]", outcome["action"])
-        if outcome["action"] == "AUTO_LEARN":
-            print("[PERSONALIZATION] Preference learned.")
-        elif outcome["action"] == "ASK_PERMISSION":
-            pending_result = outcome.get("pending_result", {})
-            if pending_result.get("status") in {"success", "already_pending"}:
-                return pending_result["pending_id"]
-    return None
 
 
 def show_preference_request(pending_id):
@@ -133,11 +104,14 @@ def handle_preference_confirmation(pending_id, user_input):
 
 def run_brady():
     print("\n==========================")
-    print("       BRADY v0.5")
+    print("       BRADY v0.6")
     print("==========================")
     print("Type 'exit' to quit.")
 
     brain = BradyBrain()
+    briefing = brain.get_startup_briefing()
+    if briefing:
+        print("\n[WELCOME BACK]\n" + briefing)
     pending_ids = load_pending_preference_ids()
     active_pending_id = None
 
@@ -153,6 +127,7 @@ def run_brady():
             continue
 
         if user_input.lower() in {"exit", "quit", "stop"}:
+            brain.end_session()
             print("Brady: Shutting down. Goodbye!")
             break
 
@@ -170,7 +145,7 @@ def run_brady():
             if confirmation_result in {"resolved", "deferred"}:
                 continue
 
-        new_pending_id = process_user_interaction(user_input)
+        new_pending_id = process_user_interaction(user_input, brain)
         if new_pending_id is not None:
             active_pending_id = new_pending_id
             if not show_preference_request(active_pending_id):

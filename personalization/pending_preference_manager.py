@@ -49,6 +49,28 @@ def create_pending_preference(
                 "pending_id": existing[0]
             }
 
+        cursor.execute("""
+            SELECT id, created_at
+            FROM pending_preferences
+            WHERE event_type = ?
+            AND context_key = ?
+            AND status = 'rejected'
+            ORDER BY id DESC
+            LIMIT 1
+        """, (event_type.strip(), context_key.strip()))
+
+        rejected = cursor.fetchone()
+
+        if rejected:
+            rejected_at = datetime.fromisoformat(rejected[1].replace(" ", "T"))
+            if rejected_at.tzinfo is None:
+                rejected_at = rejected_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - rejected_at < timedelta(days=7):
+                return {
+                    "status": "recently_rejected",
+                    "pending_id": rejected[0]
+                }
+
         expires_at = (
             datetime.now(timezone.utc) + timedelta(hours=24)
         ).isoformat()
