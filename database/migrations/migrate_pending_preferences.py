@@ -1,11 +1,9 @@
 
-import sqlite3
-
-DB_NAME = "brady_memory.db"
+from memory.database import get_connection
 
 
 def migrate_database():
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
 
     try:
         cursor = connection.cursor()
@@ -30,7 +28,12 @@ def migrate_database():
         """)
 
         connection.commit()
-        print("Pending preferences table created successfully!")
+
+        print("Pending preferences migration completed successfully!")
+
+    except Exception:
+        connection.rollback()
+        raise
 
     finally:
         connection.close()

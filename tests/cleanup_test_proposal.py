@@ -1,27 +1,34 @@
 
-import sqlite3
+from memory.database import get_connection
 
-connection = sqlite3.connect("brady_memory.db")
 
-try:
-    cursor = connection.cursor()
+def cleanup_test_proposal(pending_id):
+    connection = get_connection()
 
-    cursor.execute("""
-        UPDATE pending_preferences
-        SET status = 'rejected'
-        WHERE id = ?
-        AND status = 'pending'
-    """, (4,))
+    try:
+        cursor = connection.cursor()
 
-    connection.commit()
+        cursor.execute("""
+            UPDATE pending_preferences
+            SET status = 'rejected'
+            WHERE id = ?
+            AND status = 'pending'
+        """, (pending_id,))
 
-    cursor.execute("""
-        SELECT id, status
-        FROM pending_preferences
-        WHERE id = ?
-    """, (4,))
+        connection.commit()
 
-    print("Test proposal status:", cursor.fetchone())
+        cursor.execute("""
+            SELECT id, status
+            FROM pending_preferences
+            WHERE id = ?
+        """, (pending_id,))
 
-finally:
-    connection.close()
+        print("Test proposal status:", cursor.fetchone())
+
+    finally:
+        connection.close()
+
+
+if __name__ == "__main__":
+    pending_id = int(input("Enter the pending preference ID to reject: "))
+    cleanup_test_proposal(pending_id)

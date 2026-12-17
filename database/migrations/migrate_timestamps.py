@@ -1,29 +1,51 @@
 
-import sqlite3
+from memory.database import get_connection
 
-connection = sqlite3.connect("brady_memory.db")
-cursor = connection.cursor()
 
-# Add timestamp columns without defaults
-cursor.execute("""
-    ALTER TABLE memories
-    ADD COLUMN created_at TEXT
-""")
+def migrate_database():
+    connection = get_connection()
 
-cursor.execute("""
-    ALTER TABLE memories
-    ADD COLUMN updated_at TEXT
-""")
+    try:
+        cursor = connection.cursor()
 
-# Populate timestamps for existing records
-cursor.execute("""
-    UPDATE memories
-    SET created_at = CURRENT_TIMESTAMP,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE created_at IS NULL
-""")
+        cursor.execute("PRAGMA table_info(memories)")
 
-connection.commit()
-connection.close()
+        existing_columns = {
+            column["name"] for column in cursor.fetchall()
+        }
 
-print("Timestamp migration completed successfully!")
+        if "created_at" not in existing_columns:
+            cursor.execute("""
+                ALTER TABLE memories
+                ADD COLUMN created_at TEXT
+            """)
+            print("Added created_at column.")
+
+        if "updated_at" not in existing_columns:
+            cursor.execute("""
+                ALTER TABLE memories
+                ADD COLUMN updated_at TEXT
+            """)
+            print("Added updated_at column.")
+
+        cursor.execute("""
+            UPDATE memories
+            SET created_at = COALESCE(created_at, CURRENT_TIMESTAMP),
+                updated_at = COALESCE(updated_at, CURRENT_TIMESTAMP)
+            WHERE created_at IS NULL
+               OR updated_at IS NULL
+        """)
+
+        connection.commit()
+        print("Timestamp migration completed successfully!")
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+if __name__ == "__main__":
+    migrate_database()

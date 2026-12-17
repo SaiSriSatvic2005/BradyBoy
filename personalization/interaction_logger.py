@@ -2,8 +2,8 @@
 import sqlite3
 import json
 from datetime import datetime, timezone
+from memory.database import get_connection
 
-DB_NAME = "brady_memory.db"
 
 
 def log_interaction(event_type, context_key, metadata=None):
@@ -28,7 +28,7 @@ def log_interaction(event_type, context_key, metadata=None):
     connection = None
 
     try:
-        connection = sqlite3.connect(DB_NAME)
+        connection = get_connection()
         cursor = connection.cursor()
 
         cursor.execute("""
@@ -68,7 +68,7 @@ def get_recent_interactions(limit=10):
     connection = None
 
     try:
-        connection = sqlite3.connect(DB_NAME)
+        connection = get_connection()
         cursor = connection.cursor()
 
         cursor.execute("""

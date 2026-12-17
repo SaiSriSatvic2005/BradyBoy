@@ -1,14 +1,18 @@
-import sqlite3
 
-connection = sqlite3.connect("brady_memory.db")
+from memory.database import get_connection
 
-cursor = connection.cursor()
 
-cursor.execute("PRAGMA table_info(memories)")
+connection = get_connection()
 
-columns = cursor.fetchall()
+try:
+    cursor = connection.cursor()
 
-for column in columns:
-    print(column)
+    cursor.execute("PRAGMA table_info(memories)")
 
-connection.close()
+    columns = cursor.fetchall()
+
+    for column in columns:
+        print(tuple(column))
+
+finally:
+    connection.close()

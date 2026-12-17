@@ -1,7 +1,9 @@
-import sqlite3
-from memory_policy import decide_memory_action
 
-DB_NAME = "brady_memory.db"
+import sqlite3
+
+from memory.database import get_connection
+from memory.memory_policy import decide_memory_action
+
 
 VALID_CATEGORIES = {
     "preference",
@@ -165,7 +167,7 @@ def save_memory_with_cursor(
 
 def save_memory(category, content, source, confidence=1.0, memory_key=None):
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
 
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -204,7 +206,7 @@ def save_memory(category, content, source, confidence=1.0, memory_key=None):
 
 def retrieve_memory(category=None, keyword=None):
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
 
     try:
         cursor = connection.cursor()
@@ -245,7 +247,7 @@ def update_memory(memory_id, new_content):
             "message": "New memory content cannot be empty."
         }
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
 
     try:
         cursor = connection.cursor()
@@ -291,7 +293,7 @@ def update_memory(memory_id, new_content):
 
 def delete_memory(memory_id):
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
 
     try:
         cursor = connection.cursor()

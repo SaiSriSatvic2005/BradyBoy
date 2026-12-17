@@ -1,8 +1,6 @@
 
 import sqlite3
-
-DB_NAME = "brady_memory.db"
-
+from memory.database import get_connection
 
 def detect_patterns(min_occurrences=3):
     """
@@ -19,7 +17,7 @@ def detect_patterns(min_occurrences=3):
     connection = None
 
     try:
-        connection = sqlite3.connect(DB_NAME)
+        connection = get_connection()
         cursor = connection.cursor()
 
         cursor.execute("""

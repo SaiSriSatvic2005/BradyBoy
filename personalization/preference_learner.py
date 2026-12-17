@@ -1,5 +1,5 @@
 
-from pattern_detector import detect_patterns
+from personalization.pattern_detector import detect_patterns
 
 
 def generate_preference_proposals(min_occurrences=3):

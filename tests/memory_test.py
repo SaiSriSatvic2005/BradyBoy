@@ -1,134 +1,51 @@
 
-import sqlite3
-
-DB_NAME = "brady_memory.db"
+from memory.database import get_connection
 
 
-def get_connection():
-    connection = sqlite3.connect(DB_NAME)
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
-
-
-def initialize_database():
-
+def verify_database():
     connection = get_connection()
-    cursor = connection.cursor()
 
-    # 1. Personal memories
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS memories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            category TEXT NOT NULL,
-            content TEXT NOT NULL,
-            status TEXT DEFAULT 'active',
-            source TEXT NOT NULL,
-            confidence REAL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+    try:
+        cursor = connection.cursor()
 
-    # 2. People
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS people (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            notes TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+        cursor.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table'
+            ORDER BY name
+        """)
 
-    # 3. Relationships
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS relationships (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            person_id INTEGER NOT NULL,
-            relationship_type TEXT NOT NULL,
-            context TEXT,
-            status TEXT DEFAULT 'active',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        tables = [row["name"] for row in cursor.fetchall()]
 
-            FOREIGN KEY (person_id)
-                REFERENCES people(id)
-                ON DELETE CASCADE
-        )
-    """)
+        print("Brady database tables:")
 
-    # 4. Projects
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS projects (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
-            objective TEXT,
-            technologies TEXT,
-            status TEXT DEFAULT 'active',
-            current_progress TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+        for table in tables:
+            print("-", table)
 
-    # 5. Project updates and decisions
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS project_updates (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id INTEGER NOT NULL,
-            update_type TEXT NOT NULL,
-            description TEXT NOT NULL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        required_tables = {
+            "memories",
+            "people",
+            "relationships",
+            "projects",
+            "project_updates",
+            "tasks",
+            "routines",
+            "constraints",
+            "interaction_events",
+            "pending_memory_actions",
+            "pending_preferences"
+        }
 
-            FOREIGN KEY (project_id)
-                REFERENCES projects(id)
-                ON DELETE CASCADE
-        )
-    """)
+        missing = required_tables - set(tables)
 
-    # 6. Tasks and commitments
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            description TEXT,
-            deadline TEXT,
-            status TEXT DEFAULT 'pending',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+        if missing:
+            print("\nMissing tables:", sorted(missing))
+        else:
+            print("\nAll expected tables exist.")
 
-    # 7. Routines
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS routines (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            description TEXT,
-            frequency TEXT,
-            status TEXT DEFAULT 'active',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-
-    # 8. Constraints
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS constraints (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            category TEXT NOT NULL,
-            description TEXT NOT NULL,
-            status TEXT DEFAULT 'active',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-
-    connection.commit()
-    connection.close()
-
-    print("Brady database initialized successfully!")
+    finally:
+        connection.close()
 
 
 if __name__ == "__main__":
-    initialize_database()
+    verify_database()

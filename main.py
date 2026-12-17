@@ -2,6 +2,8 @@
 import os
 import sqlite3
 
+from memory.database import get_connection
+
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,9 +11,9 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from interaction_logger import log_interaction
-from personalization_engine import run_personalization
-from pending_preference_manager import (
+from personalization.interaction_logger import log_interaction
+from personalization.personalization_engine import run_personalization
+from personalization.pending_preference_manager import (
     get_pending_preference,
     resolve_pending_preference
 )
@@ -32,7 +34,7 @@ client = genai.Client(api_key=api_key)
 
 MODEL = "gemini-3.5-flash-lite"
 MAX_TOOL_ROUNDS = 5
-DB_NAME = "brady_memory.db"
+
 
 
 # ==========================================
@@ -186,7 +188,7 @@ def load_pending_preference_ids():
     connection = None
 
     try:
-        connection = sqlite3.connect(DB_NAME)
+        connection = get_connection()
         cursor = connection.cursor()
 
         now = datetime.now(timezone.utc).isoformat()

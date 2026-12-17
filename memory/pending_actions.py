@@ -1,8 +1,8 @@
-
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from memory.database import get_connection
 
-DB_NAME = "brady_memory.db"
+
 
 
 # ==========================================
@@ -23,7 +23,7 @@ def create_pending_action(memory_id, proposed_content, action_type="update"):
             "message": "Invalid action type."
         }
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
     cursor = connection.cursor()
 
     try:
@@ -79,7 +79,7 @@ def create_pending_action(memory_id, proposed_content, action_type="update"):
 
 def get_pending_action(action_id):
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
     cursor = connection.cursor()
 
     try:
@@ -140,7 +140,7 @@ def resolve_pending_action(action_id, confirmation):
             "message": "Please answer yes or no."
         }
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
     cursor = connection.cursor()
 
     try:
@@ -159,6 +159,7 @@ def resolve_pending_action(action_id, confirmation):
         action = cursor.fetchone()
 
         if action is None:
+            connection.rollback()
             return {
                 "success": False,
                 "message": "Pending action not found or expired."
@@ -189,6 +190,7 @@ def resolve_pending_action(action_id, confirmation):
         """, (memory_id,))
 
         if cursor.fetchone() is None:
+            connection.rollback()
             return {
                 "success": False,
                 "message": "Original memory no longer exists."
@@ -221,13 +223,20 @@ def resolve_pending_action(action_id, confirmation):
             "message": f"Pending {action_type} action approved."
         }
 
+    except sqlite3.Error as error:
+        connection.rollback()
+        return {
+            "success": False,
+            "message": str(error)
+        }
+
     finally:
         connection.close()
 
 
 def expire_pending_actions():
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
     cursor = connection.cursor()
 
     try:
@@ -248,6 +257,13 @@ def expire_pending_actions():
             "message": "Expired actions cleaned up."
         }
 
+    except sqlite3.Error as error:
+        connection.rollback()
+        return {
+            "success": False,
+            "message": str(error)
+        }
+
     finally:
         connection.close()
 
@@ -258,7 +274,7 @@ def expire_pending_actions():
 
 if __name__ == "__main__":
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
     cursor = connection.cursor()
 
     # Create a temporary memory
@@ -327,7 +343,7 @@ if __name__ == "__main__":
 
     expired_id = expired_action["action_id"]
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
     cursor = connection.cursor()
 
     # Set expiry to a past timestamp
@@ -357,7 +373,7 @@ if __name__ == "__main__":
     # VERIFY FINAL MEMORY
     # ==================================
 
-    connection = sqlite3.connect(DB_NAME)
+    connection = get_connection()
     cursor = connection.cursor()
 
     cursor.execute("""

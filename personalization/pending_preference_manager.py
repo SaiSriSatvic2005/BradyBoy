@@ -1,11 +1,8 @@
-
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from memory_manager import save_memory_with_cursor
-
-DB_NAME = "brady_memory.db"
-
+from memory.database import get_connection
+from memory.memory_manager import save_memory_with_cursor
 
 # ==========================================
 # 1. CREATE PENDING PREFERENCE
@@ -33,7 +30,7 @@ def create_pending_preference(
     connection = None
 
     try:
-        connection = sqlite3.connect(DB_NAME)
+        connection = get_connection()
         cursor = connection.cursor()
 
         cursor.execute("""
@@ -100,7 +97,7 @@ def get_pending_preference(pending_id):
     connection = None
 
     try:
-        connection = sqlite3.connect(DB_NAME)
+        connection = get_connection()
         cursor = connection.cursor()
 
         now = datetime.now(timezone.utc).isoformat()
@@ -168,7 +165,7 @@ def resolve_pending_preference(pending_id, confirmation):
     connection = None
 
     try:
-        connection = sqlite3.connect(DB_NAME)
+        connection = get_connection()
 
         # Acquire a write lock before reading the proposal.
         # This prevents concurrent approvals racing each other.
@@ -309,7 +306,7 @@ def expire_pending_preferences():
     connection = None
 
     try:
-        connection = sqlite3.connect(DB_NAME)
+        connection = get_connection()
         cursor = connection.cursor()
 
         now = datetime.now(timezone.utc).isoformat()
