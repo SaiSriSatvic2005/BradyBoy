@@ -1,5 +1,20 @@
+from datetime import datetime, timezone
 from typing import Any
 from memory.database import get_connection
+
+
+def _parse_utc_datetime(timestamp_str: str) -> datetime:
+    if not isinstance(timestamp_str, str) or not timestamp_str.strip():
+        raise ValueError("Timestamp cannot be empty.")
+    try:
+        parsed = datetime.fromisoformat(timestamp_str.strip())
+    except ValueError as error:
+        raise ValueError(
+            f"Invalid ISO-8601 timestamp '{timestamp_str}'. Expected format like 2026-12-18T18:00:00+00:00."
+        ) from error
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 class SessionRepository:
@@ -289,14 +304,13 @@ class ReminderRepository:
     def create_reminder(title: str, remind_at: str) -> int:
         if not isinstance(title, str) or not title.strip():
             raise ValueError("Reminder title cannot be empty.")
-        if not isinstance(remind_at, str) or not remind_at.strip():
-            raise ValueError("Reminder time cannot be empty.")
+        utc_dt = _parse_utc_datetime(remind_at)
 
         conn = get_connection()
         try:
             cursor = conn.execute(
                 "INSERT INTO reminders (title, remind_at) VALUES (?, ?)",
-                (title.strip(), remind_at.strip()),
+                (title.strip(), utc_dt.isoformat()),
             )
             conn.commit()
             return cursor.lastrowid
@@ -321,18 +335,28 @@ class ReminderRepository:
 
     @staticmethod
     def get_due_reminders(now_iso: str) -> list[dict[str, Any]]:
+        now_dt = _parse_utc_datetime(now_iso)
         conn = get_connection()
         try:
             rows = conn.execute(
                 """
                 SELECT id, title, remind_at, status
                 FROM reminders
-                WHERE status = 'pending' AND remind_at <= ?
+                WHERE status = 'pending'
                 ORDER BY remind_at ASC, id ASC
-                """,
-                (now_iso,),
+                """
             ).fetchall()
-            return [dict(row) for row in rows]
+            due: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                try:
+                    rem_dt = _parse_utc_datetime(item["remind_at"])
+                    if rem_dt <= now_dt:
+                        due.append(item)
+                except ValueError:
+                    if item["remind_at"] <= now_iso:
+                        due.append(item)
+            return due
         finally:
             conn.close()
 
@@ -363,5 +387,107 @@ class ReminderRepository:
             )
             conn.commit()
             return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+
+class BackgroundJobRepository:
+    """Manages async background task state for non-blocking conversations."""
+
+    VALID_STATUSES = {"queued", "running", "completed", "failed"}
+
+    @staticmethod
+    def create_job(prompt: str) -> int:
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Job prompt cannot be empty.")
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                "INSERT INTO background_jobs (prompt, status) VALUES (?, 'queued')",
+                (prompt.strip(),),
+            )
+            conn.commit()
+            return cursor.lastrowid
+        finally:
+            conn.close()
+
+    @staticmethod
+    def mark_running(job_id: int) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'running', started_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (job_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def mark_completed(job_id: int, result_text: str) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'completed', result_text = ?, completed_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (result_text, job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def mark_failed(job_id: int, error_text: str) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'failed', error_text = ?, completed_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (error_text, job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_job(job_id: int) -> dict[str, Any] | None:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                """
+                SELECT id, prompt, status, result_text, error_text, created_at, started_at, completed_at
+                FROM background_jobs
+                WHERE id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, prompt, status, result_text, error_text, created_at, started_at, completed_at
+                FROM background_jobs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]
         finally:
             conn.close()

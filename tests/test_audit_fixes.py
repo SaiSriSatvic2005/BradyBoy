@@ -232,3 +232,35 @@ def test_add_project_update_preserves_completed_status():
     completed = ProjectRepository.list_projects(status="completed")
     assert len(completed) == 1
     assert completed[0]["current_progress"] == "Archived release notes"
+
+
+def test_redact_secrets_masks_prefixed_env_and_json_keys():
+    from core.safety import redact_value
+
+    raw = 'DB_PASSWORD=hunter2 OPENAI_API_KEY="sk_test_999" AUTH_TOKEN=\'tok_abc_123\''
+    cleaned = redact_secrets(raw)
+    assert "hunter2" not in cleaned
+    assert "sk_test_999" not in cleaned
+    assert "tok_abc_123" not in cleaned
+    assert cleaned.count("[REDACTED_SECRET]") == 3
+
+    redacted_dict = redact_value({"db_password": "hunter2", "title": "safe"})
+    assert redacted_dict["db_password"] == "[REDACTED_SECRET]"
+    assert redacted_dict["title"] == "safe"
+
+
+def test_reminder_normalizes_z_and_timezone_offsets_and_rejects_bad_times():
+    from memory.repositories import ReminderRepository
+
+    with pytest.raises(ValueError, match="Invalid ISO-8601"):
+        ReminderRepository.create_reminder("Bad time", "tomorrow at 5pm")
+
+    z_id = ReminderRepository.create_reminder("UTC Z reminder", "2026-12-18T10:00:00Z")
+    ist_id = ReminderRepository.create_reminder("IST reminder", "2026-12-18T15:00:00+05:30")  # 09:30 UTC
+    later_id = ReminderRepository.create_reminder("Later UTC", "2026-12-18T12:00:00Z")
+
+    due = ReminderRepository.get_due_reminders("2026-12-18T10:00:00.500000+00:00")
+    due_ids = [r["id"] for r in due]
+    assert ist_id in due_ids
+    assert z_id in due_ids
+    assert later_id not in due_ids

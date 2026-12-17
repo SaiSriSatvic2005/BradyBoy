@@ -106,3 +106,53 @@ def test_dry_run_preview_execute_with_approval_and_undo_restores_all_files(tmp_p
     assert img.exists()
     assert not (downloads / "Documents").exists()
     assert not (downloads / "Images").exists()
+
+
+def test_organize_handles_category_named_file_and_rolls_back_on_db_error(tmp_path):
+    from memory.database import get_connection
+
+    folder = tmp_path / "messy"
+    folder.mkdir()
+    other_file = folder / "Other"
+    other_file.write_text("loose extensionless file", encoding="utf-8")
+
+    toolkit = FileToolkit([tmp_path])
+    res = toolkit.execute_organize_directory(str(folder))
+    assert res["moved_count"] == 1
+    assert (folder / "Other" / "Other").is_file()
+
+    # If undo_logs table fails during a later organize, moved files must roll back on disk
+    extra = folder / "report.txt"
+    extra.write_text("hello", encoding="utf-8")
+    conn = get_connection()
+    conn.execute("DROP TABLE undo_logs")
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(Exception):
+        toolkit.execute_organize_directory(str(folder))
+    assert extra.exists()
+
+
+def test_undo_blocks_tampered_manifest_outside_target(tmp_path):
+    import json
+    from memory.database import get_connection
+
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    victim = outside / "secret.txt"
+    victim.write_text("stay", encoding="utf-8")
+
+    conn = get_connection()
+    conn.execute(
+        "INSERT INTO undo_logs (action_type, target_dir, manifest_json) VALUES (?, ?, ?)",
+        ("organize_directory", str(allowed), json.dumps([{"src": str(allowed / "x.txt"), "dst": str(victim)}])),
+    )
+    conn.commit()
+    conn.close()
+
+    toolkit = FileToolkit([allowed])
+    with pytest.raises(PermissionError):
+        toolkit.undo_file_action()

@@ -1,8 +1,10 @@
+import ctypes
 from datetime import datetime
 from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 from typing import Any, Callable
 
 from tools.file_tools import FileToolkit
@@ -18,10 +20,72 @@ ALLOWED_APPS: dict[str, tuple[str, ...]] = {
     "chrome": ("chrome", "chrome.exe"),
 }
 
+POWER_ACTIONS = {"lock", "sleep", "shutdown", "restart", "cancel_shutdown"}
+
 
 def _default_popen(cmd: list[str]) -> int:
     proc = subprocess.Popen(cmd, shell=False)
     return proc.pid
+
+
+def _default_power_runner(action: str, delay_seconds: int) -> dict[str, Any]:
+    if sys.platform != "win32":
+        raise OSError("Windows power control is only supported on Windows.")
+
+    if action == "lock":
+        ok = bool(ctypes.windll.user32.LockWorkStation())
+        return {"executed": ok, "action": "lock", "detail": "Workstation locked."}
+
+    if action == "sleep":
+        subprocess.Popen(
+            ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+            shell=False,
+        )
+        return {"executed": True, "action": "sleep", "detail": "Sleep requested."}
+
+    if action == "shutdown":
+        res = subprocess.run(
+            ["shutdown", "/s", "/t", str(delay_seconds)],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return {
+            "executed": res.returncode == 0,
+            "action": "shutdown",
+            "delay_seconds": delay_seconds,
+            "detail": (res.stdout or res.stderr or f"Shutdown scheduled in {delay_seconds}s.").strip(),
+        }
+
+    if action == "restart":
+        res = subprocess.run(
+            ["shutdown", "/r", "/t", str(delay_seconds)],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return {
+            "executed": res.returncode == 0,
+            "action": "restart",
+            "delay_seconds": delay_seconds,
+            "detail": (res.stdout or res.stderr or f"Restart scheduled in {delay_seconds}s.").strip(),
+        }
+
+    # cancel_shutdown
+    res = subprocess.run(
+        ["shutdown", "/a"],
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    return {
+        "executed": res.returncode == 0,
+        "action": "cancel_shutdown",
+        "detail": (res.stdout or res.stderr or "Scheduled shutdown cancelled.").strip(),
+    }
 
 
 def _detect_project_types(project_dir: Path) -> list[str]:
@@ -59,15 +123,17 @@ def _run_git(project_dir: Path, args: list[str]) -> tuple[bool, str]:
 
 
 class SystemToolkit:
-    """Safe desktop app launcher and workspace inspector using allowlists and path jails."""
+    """Safe desktop app launcher, workspace inspector, and Windows power control."""
 
     def __init__(
         self,
         file_toolkit: FileToolkit,
         launcher: Callable[[list[str]], int] | None = None,
+        power_runner: Callable[[str, int], dict[str, Any]] | None = None,
     ):
         self.file_toolkit = file_toolkit
         self.launcher = launcher or _default_popen
+        self.power_runner = power_runner or _default_power_runner
 
     def get_system_info(self) -> dict[str, Any]:
         disk_target = next(
@@ -127,7 +193,6 @@ class SystemToolkit:
                 executable = found
                 break
 
-        # Fallback to primary command name if not on PATH (useful for testing/Windows aliases)
         cmd = [executable or candidates[0]]
 
         resolved_target: str | None = None
@@ -144,3 +209,20 @@ class SystemToolkit:
             "target_path": resolved_target,
             "pid": pid,
         }
+
+    def power_action(self, action: str, delay_seconds: int = 30) -> dict[str, Any]:
+        if not isinstance(action, str) or action.strip().lower() not in POWER_ACTIONS:
+            raise ValueError(f"Unsupported power action '{action}'. Allowed: {sorted(POWER_ACTIONS)}")
+
+        clean_action = action.strip().lower()
+        if isinstance(delay_seconds, bool) or not isinstance(delay_seconds, int):
+            raise ValueError("delay_seconds must be an integer.")
+        if clean_action in {"shutdown", "restart"} and not (10 <= delay_seconds <= 3600):
+            raise ValueError(
+                "For safety, shutdown/restart delay_seconds must be between 10 and 3600 seconds."
+            )
+
+        return self.power_runner(clean_action, delay_seconds)
+
+    def cancel_pending_shutdown(self) -> dict[str, Any]:
+        return self.power_action("cancel_shutdown")

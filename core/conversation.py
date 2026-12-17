@@ -7,11 +7,18 @@ class ConversationManager:
     def __init__(self):
         self.contents: list[types.Content] = []
 
-    def add_user_message(self, text: str) -> None:
+    def add_user_message(
+        self,
+        text: str,
+        extra_parts: list[types.Part] | None = None,
+    ) -> None:
+        parts = [types.Part.from_text(text=text)]
+        if extra_parts:
+            parts.extend(extra_parts)
         self.contents.append(
             types.Content(
                 role="user",
-                parts=[types.Part.from_text(text=text)],
+                parts=parts,
             )
         )
 

@@ -71,6 +71,12 @@ class FileToolkit:
         if not self.allowed_roots:
             raise ValueError("At least one allowed root directory must be configured.")
 
+    def _is_within_allowed_roots(self, resolved: Path) -> bool:
+        return any(resolved.is_relative_to(root) for root in self.allowed_roots)
+
+    def _is_accessible_entry(self, resolved: Path) -> bool:
+        return self._is_within_allowed_roots(resolved) and not _is_forbidden_path(resolved)
+
     def resolve_safe_path(self, raw_path: str) -> Path:
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise ValueError("Path cannot be empty.")
@@ -81,7 +87,7 @@ class FileToolkit:
 
         resolved = candidate.resolve()
 
-        if not any(resolved.is_relative_to(root) for root in self.allowed_roots):
+        if not self._is_within_allowed_roots(resolved):
             raise PermissionError(
                 f"Path '{resolved}' is outside permitted directories."
             )
@@ -100,7 +106,7 @@ class FileToolkit:
 
         entries = []
         for item in sorted(target.iterdir(), key=lambda p: p.name.lower()):
-            if _is_forbidden_path(item.resolve()):
+            if not self._is_accessible_entry(item.resolve()):
                 continue
             entries.append({
                 "name": item.name,
@@ -146,7 +152,7 @@ class FileToolkit:
         reserved: set[Path] = set()
 
         for item in sorted(target.iterdir(), key=lambda p: p.name.lower()):
-            if not item.is_file() or _is_forbidden_path(item.resolve()):
+            if not item.is_file() or not self._is_accessible_entry(item.resolve()):
                 continue
             category = EXTENSION_CATEGORIES.get(item.suffix.lower(), "Other")
             dest_dir = target / category
@@ -163,6 +169,19 @@ class FileToolkit:
             "moves": moves,
         }
 
+    @staticmethod
+    def _rollback_staged_and_applied(
+        applied_moves: list[dict[str, str]],
+        staged_sources: dict[Path, Path],
+    ) -> None:
+        for move in reversed(applied_moves):
+            dst = Path(move["dst"])
+            if dst.exists():
+                shutil.move(str(dst), move["src"])
+        for orig_src, staged_path in staged_sources.items():
+            if staged_path.exists() and not orig_src.exists():
+                shutil.move(str(staged_path), str(orig_src))
+
     def execute_organize_directory(self, directory: str) -> dict[str, Any]:
         """Move loose files into category folders and record a reversible undo manifest."""
         plan = self.plan_organize_directory(directory)
@@ -175,34 +194,44 @@ class FileToolkit:
                 "message": "No loose files to organize.",
             }
 
+        # Stage any loose file whose path equals a planned destination folder (e.g. a file named 'Other')
+        dest_dirs = {Path(move["dst"]).parent for move in moves}
+        staged_sources: dict[Path, Path] = {}
         applied_moves: list[dict[str, str]] = []
         try:
             for move in moves:
                 src = Path(move["src"])
+                if src in dest_dirs and src.is_file():
+                    staged = _unique_destination(src.with_name(f".brady_stage_{src.name}"), set())
+                    shutil.move(str(src), str(staged))
+                    staged_sources[src] = staged
+
+            for move in moves:
+                orig_src = Path(move["src"])
+                actual_src = staged_sources.get(orig_src, orig_src)
                 dst = Path(move["dst"])
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(src), str(dst))
+                shutil.move(str(actual_src), str(dst))
+                staged_sources.pop(orig_src, None)
                 applied_moves.append(move)
-        except Exception:
-            # Roll back partial moves on disk if an OS error hits mid-batch
-            for move in reversed(applied_moves):
-                if Path(move["dst"]).exists():
-                    shutil.move(move["dst"], move["src"])
-            raise
 
-        conn = get_connection()
-        try:
-            cursor = conn.execute(
-                """
-                INSERT INTO undo_logs (action_type, target_dir, manifest_json)
-                VALUES (?, ?, ?)
-                """,
-                ("organize_directory", plan["directory"], json.dumps(applied_moves)),
-            )
-            conn.commit()
-            undo_id = cursor.lastrowid
-        finally:
-            conn.close()
+            conn = get_connection()
+            try:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO undo_logs (action_type, target_dir, manifest_json)
+                    VALUES (?, ?, ?)
+                    """,
+                    ("organize_directory", plan["directory"], json.dumps(applied_moves)),
+                )
+                conn.commit()
+                undo_id = cursor.lastrowid
+            finally:
+                conn.close()
+        except Exception:
+            # Roll back moves on disk if either file move or DB undo logging fails
+            self._rollback_staged_and_applied(applied_moves, staged_sources)
+            raise
 
         return {
             "directory": plan["directory"],
@@ -243,8 +272,10 @@ class FileToolkit:
             reverted_count = 0
 
             for move in reversed(moves):
-                src = Path(move["src"])
-                dst = Path(move["dst"])
+                src = self.resolve_safe_path(move["src"])
+                dst = self.resolve_safe_path(move["dst"])
+                if not src.is_relative_to(target_root) or not dst.is_relative_to(target_root):
+                    raise PermissionError("Undo manifest contains paths outside target directory.")
                 if dst.exists():
                     src.parent.mkdir(parents=True, exist_ok=True)
                     safe_restore = _unique_destination(src, set())

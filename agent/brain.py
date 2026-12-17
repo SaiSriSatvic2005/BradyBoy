@@ -20,6 +20,7 @@ from memory.repositories import (
     TaskRepository,
 )
 from tools.browser_tools import BrowserToolkit
+from tools.computer_tools import ComputerToolkit
 from tools.file_tools import FileToolkit
 from tools.system_tools import ALLOWED_APPS, SystemToolkit
 
@@ -87,6 +88,18 @@ class OpenAppArg(ToolArgs):
     )
 
 
+class PowerActionArg(ToolArgs):
+    action: Literal["lock", "sleep", "shutdown", "restart"] = Field(
+        ..., description="PC power action to execute (always requires confirmation)"
+    )
+    delay_seconds: int = Field(
+        default=30,
+        ge=10,
+        le=3600,
+        description="Grace countdown in seconds for shutdown/restart (10-3600s)",
+    )
+
+
 class SearchWebArg(ToolArgs):
     query: str = Field(..., description="Web search query (e.g., 'FastAPI WebSocket tutorial')")
     max_results: int = Field(default=5, ge=1, le=10, description="Max search results")
@@ -95,6 +108,21 @@ class SearchWebArg(ToolArgs):
 class FetchWebpageArg(ToolArgs):
     url: str = Field(..., description="Public http/https URL to read and summarize")
     max_chars: int = Field(default=6000, ge=200, le=20000, description="Max extracted chars")
+
+
+class AnalyzeScreenArg(ToolArgs):
+    question: str = Field(
+        default="What is on my screen right now?",
+        description="Specific question about what is visible on screen",
+    )
+
+
+class AnalyzeImageArg(ToolArgs):
+    path: str = Field(..., description="Permitted image file path (.png, .jpg, .webp)")
+    question: str = Field(
+        default="Describe what is shown in this image.",
+        description="Question about the image",
+    )
 
 
 def _get_time() -> str:
@@ -145,9 +173,14 @@ def _manage_reminder(
     if action == "list":
         return {"success": True, "reminders": ReminderRepository.list_pending_reminders()}
     if action == "create":
-        if not title or not remind_at:
+        clean_title = title.strip() if isinstance(title, str) else ""
+        clean_remind_at = remind_at.strip() if isinstance(remind_at, str) else ""
+        if not clean_title or not clean_remind_at:
             return {"success": False, "error": "Both title and remind_at are required."}
-        new_id = ReminderRepository.create_reminder(title=title, remind_at=remind_at)
+        try:
+            new_id = ReminderRepository.create_reminder(title=clean_title, remind_at=clean_remind_at)
+        except ValueError as error:
+            return {"success": False, "error": str(error)}
         return {"success": True, "reminder_id": new_id}
     if reminder_id is None:
         return {"success": False, "error": "reminder_id is required to cancel."}
@@ -158,6 +191,7 @@ def _build_default_registry(
     file_toolkit: FileToolkit,
     system_toolkit: SystemToolkit,
     browser_toolkit: BrowserToolkit,
+    computer_toolkit: ComputerToolkit,
 ) -> ToolRegistry:
     registry = ToolRegistry()
 
@@ -264,6 +298,19 @@ def _build_default_registry(
         checks_paths=True,
     )
     registry.register(
+        "power_action",
+        "Locks, sleeps, shuts down, or restarts the Windows PC with a cancelable countdown (requires approval).",
+        system_toolkit.power_action,
+        args_schema=PowerActionArg,
+        risk_tier="EXTERNAL_OR_OS",
+    )
+    registry.register(
+        "cancel_pending_shutdown",
+        "Aborts a pending Windows shutdown or restart countdown immediately.",
+        system_toolkit.cancel_pending_shutdown,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
         "search_web",
         "Searches the public web for tutorials, docs, and information.",
         browser_toolkit.search_web,
@@ -274,6 +321,20 @@ def _build_default_registry(
         "Fetches and extracts readable text from a public http/https webpage safely.",
         browser_toolkit.fetch_webpage,
         args_schema=FetchWebpageArg,
+    )
+    registry.register(
+        "analyze_screen",
+        "Captures the current screen (respecting privacy blocklists) and analyzes what is visible (requires approval).",
+        computer_toolkit.analyze_screen,
+        args_schema=AnalyzeScreenArg,
+        risk_tier="EXTERNAL_OR_OS",
+    )
+    registry.register(
+        "analyze_image_file",
+        "Reads and analyzes an image file inside permitted directories.",
+        computer_toolkit.analyze_image_file,
+        args_schema=AnalyzeImageArg,
+        checks_paths=True,
     )
 
     return registry
@@ -288,14 +349,26 @@ class BradyBrain:
         session_title: str | None = None,
         allowed_roots: Sequence[Path] | None = None,
         app_launcher: Any | None = None,
+        power_runner: Any | None = None,
         browser_toolkit: BrowserToolkit | None = None,
+        computer_toolkit: ComputerToolkit | None = None,
     ):
         self.llm = llm_client or GeminiClient()
         self.file_toolkit = FileToolkit(allowed_roots or settings.allowed_file_roots)
-        self.system_toolkit = SystemToolkit(self.file_toolkit, launcher=app_launcher)
+        self.system_toolkit = SystemToolkit(
+            self.file_toolkit,
+            launcher=app_launcher,
+            power_runner=power_runner,
+        )
         self.browser_toolkit = browser_toolkit or BrowserToolkit()
+        self.computer_toolkit = computer_toolkit or ComputerToolkit(
+            self.file_toolkit, self.llm
+        )
         self.registry = _build_default_registry(
-            self.file_toolkit, self.system_toolkit, self.browser_toolkit
+            self.file_toolkit,
+            self.system_toolkit,
+            self.browser_toolkit,
+            self.computer_toolkit,
         )
         self.executor = ToolExecutor(self.registry)
         self.engine = AgentEngine(
@@ -337,13 +410,52 @@ class BradyBrain:
         return "\n".join(lines)
 
     def chat(self, user_message: str) -> AgentTurnResult:
-        memory_summary = self.context_builder.build(user_message)
-        turn = self.engine.run_turn(user_message, memory_summary=memory_summary)
+        if not isinstance(user_message, str) or not user_message.strip():
+            raise ValueError("Message content cannot be empty.")
+        clean_message = user_message.strip()
+        memory_summary = self.context_builder.build(clean_message)
+        turn = self.engine.run_turn(clean_message, memory_summary=memory_summary)
         if turn.approval_request is not None:
-            self._pending_user_message = user_message
+            self._pending_user_message = clean_message
             return turn
 
-        SessionRepository.append_message(self.session_id, "user", user_message)
+        SessionRepository.append_message(self.session_id, "user", clean_message)
+        SessionRepository.append_message(self.session_id, "model", turn.reply)
+        return turn
+
+    def chat_with_media(
+        self,
+        user_message: str,
+        media_bytes: bytes,
+        mime_type: str,
+    ) -> AgentTurnResult:
+        """Process a multimodal message carrying an image or audio clip cleanly."""
+        if not isinstance(media_bytes, (bytes, bytearray)) or not media_bytes:
+            raise ValueError("Media bytes cannot be empty.")
+        if len(media_bytes) > 20 * 1024 * 1024:
+            raise ValueError("Attached media exceeds 20 MB limit.")
+        if not isinstance(mime_type, str) or not mime_type.strip():
+            raise ValueError("mime_type is required.")
+
+        clean_mime = mime_type.strip()
+        prompt_text = (
+            user_message.strip()
+            if isinstance(user_message, str) and user_message.strip()
+            else "Analyze the attached media."
+        )
+        memory_summary = self.context_builder.build(prompt_text)
+        media_part = types.Part.from_bytes(data=bytes(media_bytes), mime_type=clean_mime)
+        turn = self.engine.run_turn(
+            prompt_text,
+            memory_summary=memory_summary,
+            extra_parts=[media_part],
+        )
+        stored_label = f"[{clean_mime} attached] {prompt_text}"
+        if turn.approval_request is not None:
+            self._pending_user_message = stored_label
+            return turn
+
+        SessionRepository.append_message(self.session_id, "user", stored_label)
         SessionRepository.append_message(self.session_id, "model", turn.reply)
         return turn
 

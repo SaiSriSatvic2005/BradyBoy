@@ -195,12 +195,17 @@ class AgentEngine:
             hit_limit=False,
         )
 
-    def run_turn(self, user_message: str, memory_summary: str = "") -> AgentTurnResult:
+    def run_turn(
+        self,
+        user_message: str,
+        memory_summary: str = "",
+        extra_parts: list[types.Part] | None = None,
+    ) -> AgentTurnResult:
         if self._pending_batch is not None:
             raise RuntimeError("Pending tool approval must be resolved before starting a new turn.")
 
         checkpoint = self.conversation.length()
-        self.conversation.add_user_message(user_message)
+        self.conversation.add_user_message(user_message, extra_parts=extra_parts)
 
         system_instruction = build_system_prompt(memory_summary)
         gemini_tools = self.registry.to_gemini_tools()

@@ -1,23 +1,25 @@
 # Brady — Master Engineering Plan, Critique & Teaching Roadmap (v0.5 → v1.0)
 
 > **Dual Objective:** Build Brady as both a **standout Major Academic Project** (rigorous architecture, security threat model, measurable evaluation suite) and a **minor production-grade personal AI assistant** (reliable daily driver, safe database migrations, zero-trust cross-device access, automated tests).
+>
+> **Current Verified Progress:** Milestones `v0.5`, `v0.6`, `v0.7`, `v0.8`, and `v0.9` are implemented and verified (`81 passed` in `pytest`). Next up: **Milestone `v1.0`** (Safe PC Power Control, Always-On FastAPI + Background Jobs, Speaker Verification Voiceprint Lock, Windows Live Companion, and Flutter Android).
 
 ---
 
 ## Table of Contents
 
-1. [Honest Engineering Audit of Brady Today (v0.5)](#1-honest-engineering-audit-of-brady-today-v05)
+1. [Honest Engineering Audit of Brady Today (v0.5 Baseline -> v0.9)](#1-honest-engineering-audit-of-brady-today-v05-baseline---v09)
 2. [Candid Critique of the Original v0.6–v1.0 Plan](#2-candid-critique-of-the-original-v06v10-plan)
-3. [New High-Impact Idea Proposals](#3-new-high-impact-idea-proposals)
+3. [New High-Impact Idea Proposals & v1.0 Specialties](#3-new-high-impact-idea-proposals--v10-specialties)
 4. [Target v1.0 Architecture & Codebase Map](#4-target-v10-architecture--codebase-map)
 5. [Updated Milestone Roadmap (v0.5 Closeout → v1.0)](#5-updated-milestone-roadmap-v05-closeout--v10)
 6. [How We Will Build Together (The Conversational Teaching Method)](#6-how-we-will-build-together-the-conversational-teaching-method)
-7. [Immediate Next Sessions (Closing v0.5 Properly)](#7-immediate-next-sessions-closing-v05-properly)
+7. [Roadmap Execution Tracker & Next v1.0 Sessions](#7-roadmap-execution-tracker--next-v10-sessions)
 8. [Major Project Report & Evaluation Tracking](#8-major-project-report--evaluation-tracking)
 
 ---
 
-## 1. Honest Engineering Audit of Brady Today (v0.5)
+## 1. Honest Engineering Audit of Brady Today (v0.5 Baseline -> v0.9)
 
 After reading every existing module, migration, database schema, and test script in the repository, here is an objective assessment of where Brady stands right now.
 
@@ -93,9 +95,9 @@ In a Major Project presentation (and real daily use on your own PC), *"I added a
 
 ---
 
-## 3. New High-Impact Idea Proposals
+## 3. New High-Impact Idea Proposals & v1.0 Specialties
 
-These six focused upgrades turn Brady from a "good chatbot with SQLite" into a **portfolio-grade production system and standout Major Project** without exploding the scope:
+These ten focused upgrades turn Brady from a "good chatbot with SQLite" into a **portfolio-grade production system, always-on personal assistant, and standout Major Project** without exploding the scope:
 
 ### Proposal 1: Typed Capability Contracts (Pydantic + MCP-Compatible Tool Design)
 - **What:** Replace manual `FunctionDeclaration` boilerplate and zero-arg tool dispatch with a single declarative `@tool` contract using `pydantic` (already installed in `.venv`!). Each tool declares its input schema, `risk_tier` (`SAFE_READ`, `REVERSIBLE_WRITE`, `EXTERNAL_EFFECT`, `SENSITIVE_DESTRUCTIVE`), `requires_confirmation`, and timeout.
@@ -130,6 +132,28 @@ These six focused upgrades turn Brady from a "good chatbot with SQLite" into a *
   - **Prompt Injection Resistance** (malicious instructions embedded inside a mock file or webpage must be quarantined as untrusted data, never executed as commands).
 - **Why it wins:** Gives you hard numbers, charts, and ablation tables for your Major Project thesis/presentation!
 
+### Proposal 7: Always-On Background Triggers ("Hey Brady" + Global Hotkey + Follow-Up Window)
+- **What:** Remove the need to open a terminal or full app every time:
+  - **Windows Global Hotkey (`Alt+Space`):** Pops a lightweight Spotlight-style quick bar over your active window.
+  - **Offline Wake Word (`"Hey Brady"`):** Local mic listener (e.g., `openWakeWord`) triggers audio capture *only* when `"Hey Brady"` is spoken—no audio is transmitted before the wake word.
+  - **Natural Follow-Up Window (8–10s):** After Brady responds, the mic/session stays open briefly so you can say *"Yes, approve it"* or *"Add a reminder"* without repeating `"Hey Brady"`.
+  - **Android Quick Triggers:** Home-screen Mic Widget, Quick Settings / Assistant shortcut, and actionable notification-shade `[Approve] / [Deny]` buttons (respecting Android battery limits via optional Hands-Free Foreground Mode).
+
+### Proposal 8: Async Background Job Queue (Talk to Brady While It Works)
+- **What:** Move long-running tasks (multi-page web research, batch file organization) onto an `asyncio` worker backed by a `background_jobs` SQLite table inside FastAPI.
+- **User Experience:** Tell Brady *"Research 5 FastAPI tutorials"* → Brady replies immediately *"Working on that in the background"* → 3 seconds later you can still ask *"What tasks do I have today?"* without freezing → when the job completes, Brady announces/notifies with the summary!
+
+### Proposal 9: Speaker Verification Voiceprint Lock ("Do I know you? You don't sound familiar.")
+- **What:** Store your local voiceprint embedding (`speaker_profiles` table) from 3–5 enrollment phrases and score incoming audio via cosine similarity before running tools or accessing memories (`intelligence/speaker_auth.py`).
+  - **Unknown speaker:** Blocks all tools/memories, logs the rejected voice event to `audit_logs`, and replies: *"Do I know you? You don't sound familiar."*
+  - **Honest Defense-in-Depth Threat Model:** Because voiceprints alone can be challenged by noisy rooms, colds, or audio replay/AI voice clones, **Tier-0/1** queries accept voiceprint verification while **Tier-2 / sensitive OS commands** require **Voiceprint + 1-tap screen/phone approval** (or a spoken fallback passphrase).
+
+### Proposal 10: Safe Windows Power Control (`power_action`: Lock, Sleep, Graceful Shutdown & Restart)
+- **What:** Add `power_action` (`lock`, `sleep`, `shutdown`, `restart`, `cancel_shutdown`) to `tools/system_tools.py`:
+  - **`lock`:** Uses Windows `user32.LockWorkStation()` (`shell=False`)—zero data loss, works locally or remotely from Android!
+  - **`shutdown` / `restart`:** Uses a **30-second cancelable countdown** (`shutdown /s /t 30`, abortable via `shutdown /a`) rather than an instant hard kill that loses unsaved work.
+  - **Mandatory Safety Gates:** Tier-2 (`EXTERNAL_OR_OS`) confirmation required, gated by Voiceprint/Device Token auth, immune to webpage prompt injection, and audited in `audit_logs`. *(Honest hardware note: once powered off, Brady Core stops on that PC—waking a powered-off PC requires external Wake-on-LAN hardware.)*
+
 ---
 
 ## 4. Target v1.0 Architecture & Codebase Map
@@ -146,12 +170,13 @@ flowchart TD
 
     subgraph CoreServer["Brady Core Server (FastAPI + Python)"]
         AUTH["Auth & Device Scopes (JWT / Tailscale)"]
+        SPK["Speaker Verification Gate (Voiceprint Lock)"]
         API["REST + WebSocket / SSE Gateway"]
         AGENT["Interface-Agnostic Agent Engine (Think -> Act -> Observe)"]
         SAFETY["4-Tier Safety & Policy Engine (Allowlists, Approvals, Budgets)"]
         CTX["Hybrid Context Builder (Profile + Episodic + Vector/FTS5)"]
         PERS["Personalization & Extractor Pipeline"]
-        SCHED["Background Scheduler (Reminders & Briefings)"]
+        JOBS["Async Background Job Queue + Scheduler"]
     end
 
     subgraph Brain["Gemini AI Layer"]
@@ -161,59 +186,65 @@ flowchart TD
     subgraph Storage["Local Data Layer (SQLite)"]
         SQL["Structured Tables (Projects, Tasks, People, Routines, Constraints)"]
         VEC["FTS5 + Embedding Index + Session Summaries"]
-        AUDIT["Pending Approvals + Undo Journal + Audit Telemetry"]
+        AUDIT["Pending Approvals + Undo Journal + Audit Telemetry + Voiceprints"]
     end
 
     subgraph WinNode["Windows Companion Node (Capability-Scoped)"]
+        WAKE["Wake Word (Hey Brady) + Global Hotkey (Alt+Space)"]
         FS["File Tools (Path Jail + Secret Redaction + Undo)"]
-        APP["System & App Launcher (Allowlisted Apps)"]
-        BRW["Playwright Browser Agent (Content Quarantine)"]
-        VIS["Screen Capture + Desktop Toast Notifications"]
+        APP["System, App Launcher & Power Control (Lock/Shutdown)"]
+        BRW["Browser Agent (SSRF + Content Quarantine)"]
+        VIS["Screen Capture + Privacy Blocklist + TTS + Notifications"]
     end
 
     CLI --> AGENT
     AND -->|"WSS / HTTPS (Tailscale)"| AUTH
     TRAY -->|"Local WSS"| AUTH
-    AUTH --> API --> AGENT
+    WAKE --> TRAY
+    AUTH --> SPK --> API --> AGENT
     AGENT <--> SAFETY
     AGENT <--> CTX
     AGENT <--> GROUTER
     AGENT --> PERS
-    SCHED --> API
+    AGENT --> JOBS
+    JOBS --> API
     CTX <--> SQL
     CTX <--> VEC
     SAFETY <--> AUDIT
     AGENT -->|"Scoped Tool RPC (WSS)"| WinNode
 ```
 
-### How Existing Empty Folders Map Into the Architecture
+### Codebase Module Map (Current Status & v1.0 Targets)
 
-Notice how cleanly your already-scaffolded directories fit this architecture—zero wasted setup:
-
-| Existing Path | Current State | Target Production Responsibility |
+| Path | Current State | Responsibility |
 | :--- | :--- | :--- |
-| `config/settings.py` | Empty | Pydantic-validated settings (`env`, DB path, model names, path allowlists, token/round budgets). |
-| `config/prompts.py` | Empty | Versioned system prompts, extraction schemas, prompt-injection quarantine instructions. |
-| `core/tool_registry.py` | Empty | Typed `@tool` registry, Pydantic input schemas, Gemini `FunctionDeclaration` auto-builder, risk metadata. |
-| `core/tool_executor.py` | Empty | Argument validation, 4-tier safety enforcement, secret redaction, timeout isolation, audit logging. |
-| `core/conversation.py` | Empty | Persistent `sessions` & `messages` management, token windowing, rolling episode summarization. |
-| `core/agent.py` | Empty | Interface-agnostic `Think -> Act -> Observe` loop yielding structured events & `ApprovalRequest` pauses. |
-| `intelligence/gemini_client.py` | Empty | `google-genai` wrapper with retries (`tenacity`), tiered model routing, structured output, token telemetry. |
-| `intelligence/context_builder.py` | Empty | Assembles bounded prompt context: user preferences, active projects/tasks, FTS5/vector hits, recent turns. |
-| `intelligence/interaction_extractor.py` | Empty | Structured Gemini classifier separating genuine behaviors, entities, and tasks from hypothetical chatter. |
-| `memory/database.py` | Active | Connection factory (`DB_PATH` configurable via env for safe tests), WAL mode (`PRAGMA journal_mode=WAL`), migrations. |
-| `memory/repositories.py` | Empty | Clean CRUD + query repositories for `people`, `relationships`, `projects`, `project_updates`, `tasks`, `routines`, `constraints`, `sessions`, `reminders`. |
-| `memory/memory_manager.py` | Active | Core memory CRUD, validation, conflict detection, FTS5/embedding sync. |
-| `memory/memory_policy.py` | Active | Deterministic sensitivity, conflict, and update policies. |
-| `memory/pending_actions.py` | Needs bugfix | Safe pending update/delete/tool-action ledger with expiration & atomic resolution. |
-| `personalization/` | Active | Pattern detection, preference proposals, approval workflow, confidence tracking. |
-| `tools/file_tools.py` | Empty | Path-jailed read/search/organize with `.env`/secret redaction & undo manifest. |
-| `tools/system_tools.py` | Empty | Time, system health, allowlisted app launching, reminder scheduling. |
-| `tools/browser_tools.py` | Empty | Playwright search/navigation/page extraction with untrusted-content wrapping. |
-| `tools/computer_tools.py` | Empty | Scoped screen capture & UI inspection via Windows Companion Node. |
-| `database/schema.sql` | Empty | Authoritative full DDL snapshot matching all migrations (used for clean test DB creation & documentation). |
-| `interfaces/` | Empty | Thin adapters: `interfaces/cli/`, `interfaces/api/` (FastAPI), `interfaces/windows_node/`. |
-| `agent/brain.py` | Empty | Clean high-level facade composing `AgentEngine` + `ContextBuilder` + `Memory` (replaces script logic in `main.py`). |
+| `config/settings.py` | Active (v0.5–v0.8) | Environment settings, `BRADY_ALLOWED_ROOTS`, model config, round budgets. |
+| `config/prompts.py` | Active (v0.5–v0.8) | System rules, memory injection, untrusted web content quarantine instructions. |
+| `core/tool_registry.py` | Active (v0.5–v0.7) | Single-source-of-truth Pydantic `@tool` schema builder, `ToolArgs`, risk tiers, `checks_paths`. |
+| `core/tool_executor.py` | Active (v0.5–v0.7) | Strict argument validation, 4-tier safety enforcement, JSON normalization, audit logging. |
+| `core/safety.py` | Active (v0.7–v0.9) | Fail-closed risk policy, path traversal protection, secret redaction, `AuditLogger`. |
+| `core/conversation.py` | Active (v0.5–v0.9) | Multimodal `user`/`model` turn management with exception rollback (`truncate`). |
+| `core/agent.py` | Active (v0.5–v0.9) | Interface-agnostic `Think -> Act -> Observe` loop with mid-batch Tier-2 pause/resume. |
+| `intelligence/gemini_client.py` | Active (v0.5–v0.7) | `google-genai` wrapper with `tenacity` retries and structured JSON output. |
+| `intelligence/context_builder.py` | Active (v0.6–v0.8) | Bounded 1-page context briefing (memories, projects, tasks, session summaries). *(FTS5/vectors in v1.0)* |
+| `intelligence/interaction_extractor.py` | Active (v0.6) | Structured Gemini classifier gating genuine vs hypothetical/roleplay chatter. |
+| `intelligence/voice.py` | Active (v0.9) | Audio validation, Gemini multimodal voice turns, injection-safe Windows `System.Speech` TTS. |
+| `intelligence/speaker_auth.py` | **Planned (v1.0)** | Voiceprint enrollment (`speaker_profiles`), cosine verification, passphrase fallback. |
+| `memory/database.py` | Active (v0.5) | Centralized SQLite factory (`BRADY_DB_PATH` test override, WAL mode, FK enforcement, `busy_timeout`). |
+| `memory/repositories.py` | Active (v0.6–v0.9) | Clean JSON-safe repositories for sessions, projects, tasks, and UTC-normalized reminders. |
+| `memory/memory_manager.py` | Active (v0.5–v0.8) | Memory CRUD, validation, conflict detection, SQL `LIKE` escaping, explicit timestamps. |
+| `memory/memory_policy.py` | Active (v0.5) | Deterministic sensitivity, conflict, and update policies. |
+| `memory/pending_actions.py` | Active (v0.5) | Pending memory update/delete ledger with expiration and atomic resolution. |
+| `personalization/` | Active (v0.5–v0.7) | Pattern detection, preference proposals, 7-day rejection cooldown, atomic approval. |
+| `tools/file_tools.py` | Active (v0.8) | Path-jailed read/list/organize with binary/secret safety, staging, and SQLite `undo_logs`. |
+| `tools/system_tools.py` | Active (v0.8) | System snapshot, Git/stack workspace inspection, allowlisted apps; **next: `power_action`**. |
+| `tools/browser_tools.py` | Active (v0.8) | Public-web search & readable page fetcher with SSRF IP/redirect defense and quarantine. |
+| `tools/computer_tools.py` | Active (v0.9) | Privacy-window-gated screenshot capture and path-jailed image analysis. |
+| `database/schema.sql` | Active (v0.5–v0.8) | Authoritative 17-table DDL snapshot matching all migrations (`v0.6`, `v0.7`, `v0.8`). |
+| `interfaces/api/` | **Planned (v1.0)** | Always-on FastAPI REST + WebSocket gateway, device JWT auth, background job queue, scheduler. |
+| `interfaces/windows_node/` | **Planned (v1.0)** | System Tray, `Alt+Space` global hotkey overlay, `"Hey Brady"` wake word, Toast alerts. |
+| `mobile/` | **Planned (v1.0)** | Flutter Android app (Chat, Voice Widget, Approval Inbox, Memory Inspector, Push Notifications). |
+| `agent/brain.py` | Active (v0.5–v0.9) | High-level facade unifying `AgentEngine`, tools, sessions, startup briefings, and media turns. |
 
 ---
 
@@ -323,26 +354,28 @@ We will advance **only when each milestone passes its Acceptance Gate** (Rule 3:
 
 ---
 
-### Milestone v1.0 — Brady Personal AI Assistant (FastAPI + Windows + Flutter Android)
-**Goal:** Ship a cohesive, secure, daily-usable personal assistant across Android and Windows, backed by a comprehensive Major Project evaluation pack.
+### Milestone v1.0 — Brady Personal AI Assistant (Always-On Core, Voice Lock & Multi-Device)
+**Goal:** Ship a cohesive, always-on, voice-authenticated personal assistant across Windows and Android, backed by a comprehensive Major Project evaluation pack.
 
 - **Key Deliverables:**
-  1. **FastAPI Production Backend (`interfaces/api/`):**
-     - REST endpoints (`/health`, `/sessions`, `/memories`, `/approvals`, `/reminders`, `/audit`) + WebSocket `/ws/chat` streaming real-time tokens, tool states, and interactive approval cards.
-     - Device-scoped authentication (JWT + pairing token) and private deployment via Tailscale/HTTPS.
-  2. **Flutter Android Client (`mobile/`):**
-     - Clean Material 3 UI:
-       - **Chat & Voice Tab:** Streaming replies, push-to-talk voice notes, multimodal image/screenshot sharing.
-       - **Approvals Inbox:** Approve/reject pending preferences, sensitive tool calls, or Windows file-organization plans right from your phone.
-       - **Memory & Projects Inspector:** Browse, search, edit, or delete memories, active projects, tasks, and reminders (no black-box AI!).
-       - **Notifications:** Reminder alerts and proactive morning/milestone briefings.
-  3. **Windows Companion Tray App:** Auto-connects to Brady Core, displays live connection & permission status, executes approved local/VS Code/browser actions, and supports quick-hotkey activation.
-  4. **Deployment, Backup & Major Project Documentation Pack:**
-     - Automated encrypted/scheduled SQLite backup (`sqlite3 .backup` API, never file-copy while locked!).
-     - Final Quantitative Evaluation Report (memory recall, tool accuracy, safety/injection defense rates, p50/p95 latencies).
+  1. **Safe PC Power Control (`tools/system_tools.py`):**
+     - `power_action` (`lock`, `sleep`, `shutdown`, `restart`, `cancel_shutdown`) using Windows `LockWorkStation()` and graceful 30-second countdown (`shutdown /s /t 30` + `shutdown /a` abort), protected by Tier-2 confirmation, Voiceprint/Auth gating, and `audit_logs`.
+  2. **FastAPI Production Backend + Async Background Job Queue (`interfaces/api/`):**
+     - REST endpoints (`/health`, `/sessions`, `/memories`, `/approvals`, `/reminders`, `/jobs`, `/audit`, `/chat`, `/chat/media`, `/voice`) + WebSocket `/ws/chat` streaming real-time events and interactive approval cards.
+     - **`background_jobs` SQLite table + `asyncio` worker:** Long-running tasks (web research, file triage) execute asynchronously so you can keep conversing with Brady while background work finishes and notifies you.
+     - Background reminder scheduler loop + device-scoped JWT auth + private deployment via Tailscale/HTTPS.
+  3. **Speaker Verification Voiceprint Lock (`intelligence/speaker_auth.py` + `speaker_profiles` table):**
+     - One-time voice enrollment + local cosine-similarity verification gate on incoming voice requests.
+     - Unknown voices are refused all tools/memories (*"Do I know you? You don't sound familiar."*) and logged in `audit_logs`, with two-factor fallback (screen/phone approval or passphrase) for noisy rooms, colds, or replay defense.
+  4. **Windows Live Companion (`interfaces/windows_node/`):**
+     - System Tray daemon + Global Hotkey (`Alt+Space`) floating quick-input bar + local `"Hey Brady"` offline wake-word detector with an 8–10 second natural follow-up conversation window + Windows Toast Notifications.
+  5. **Flutter Android Client (`mobile/`):**
+     - Material 3 app featuring Chat & Push-to-Talk Voice, 1-Tap Home Mic Widget / Quick Tile, Approvals Inbox (including file plans & PC lock/shutdown confirmations), Memory & Projects Inspector, and Push/Notification-shade actions.
+  6. **Backup, Hybrid FTS5/Vector Upgrade & Major Project Evaluation Pack (`tests/evals/`):**
+     - Automated SQLite `.backup()` scheduling, FTS5/vector memory upgrade in `ContextBuilder`, and quantitative benchmark report (memory recall, hypothetical filtering, tool accuracy, prompt-injection defense, speaker verification FAR/FRR, and latencies).
 
 - **Acceptance Gate for v1.0:**
-  - All 8 target user scenarios from your roadmap ("What was I working on yesterday?", "Continue my project", "Organize my downloads folder", "Find a tutorial and summarize it", "Open VS Code and check my project", "Remind me about my meeting", "What is on my screen?", and voice request) work end-to-end across Android + Windows + FastAPI with zero manual DB hacks and full automated test coverage.
+  - All 8 original target scenarios PLUS live wake-word conversation while background jobs run, unknown-speaker rejection (*"Do I know you? You don't sound familiar."*), and remote/local PC lock & graceful cancelable shutdown pass end-to-end automated tests.
 
 ---
 
@@ -371,36 +404,25 @@ Because you want to **understand every single component before implementing** an
 
 ---
 
-## 7. Immediate Next Sessions (Closing v0.5 Properly)
+## 7. Roadmap Execution Tracker & Next v1.0 Sessions
 
-Before jumping into v0.6, here is our exact **5-session mini-curriculum** to cleanly finish v0.5 and bridge into the modular architecture:
+### Completed Foundation & Core Milestones (`81/81 pytest` Passing)
+- **[x] Sessions 1–5 (`v0.5` Closeout):** Fixed SQLite safety bugs, isolated `pytest` temp DB (`BRADY_DB_PATH` + `WAL`), populated `schema.sql`, built `config/`, `core/`, `intelligence/gemini_client.py`, `agent/brain.py`, and fixed multi-turn amnesia + typed Pydantic tools.
+- **[x] Session 6 (`v0.6` Context-Aware Intelligence):** Added `sessions`/`messages`/`session_summaries`, `repositories.py`, `ContextBuilder`, `InteractionExtractor` (blocking hypotheticals), 7-day preference rejection cooldown, and startup briefings.
+- **[x] Session 7 (`v0.7` Safety & Reliability):** Added 4-tier `SafetyPolicyEngine`, fail-closed `risk_tier`, quoted/JSON secret redaction, SQLite `audit_logs`, Tier-2 pause/resume `_PendingToolBatch`, `tenacity` retries, and UTC-normalized `ReminderRepository`.
+- **[x] Session 8 (`v0.8` File, System & Browser Tools):** Added path-jailed `FileToolkit` with dry-run + `undo_logs`, `SystemToolkit` (`inspect_project_status` + allowlisted `open_application`), and `BrowserToolkit` (SSRF IP/redirect blocking + untrusted web quarantine).
+- **[x] Session 9 (`v0.9` Vision & Voice Intelligence):** Added privacy-window-gated `ComputerToolkit` (`analyze_screen` / `analyze_image_file`), multimodal `chat_with_media`, and `VoiceAssistant` (audio validation + injection-safe Windows `System.Speech` TTS).
 
-### Session 1: Surgical Bugfixes + Schema Truth + Safe Test Isolation
-- **Concepts taught:** Why silent `NameError` bugs happen in exception blocks; why tests must never touch production SQLite files; WAL mode (`PRAGMA journal_mode=WAL`) and `busy_timeout`; idempotent `schema.sql` vs migrations.
-- **Code work:**
-  - Fix missing `import sqlite3` in `main.py` and `memory/memory_manager.py`.
-  - Fix `connectiget_connection(_NAME)` + transaction safety in `memory/pending_actions.py`.
-  - Allow `BRADY_DB_PATH` override in `memory/database.py` and populate `database/schema.sql`.
-  - Install `pytest` in `.venv` and set up `tests/conftest.py` with an isolated temp DB fixture.
-
-### Session 2: Database Integrity, Transaction & Concurrency Regression Tests
-- **Concepts taught:** Testing ACID transactions, foreign key cascade deletion, expiration boundaries, and simulating concurrent approval races with Python `threading`.
-- **Code work:** Automated `pytest` suite replacing manual DB-mutating checks (`test_db_integrity.py`, `test_atomic_transactions.py`).
-
-### Session 3: Memory CRUD, Policy & Personalization Regression Tests
-- **Concepts taught:** Testing pure policy engines vs stateful DB managers; boundary testing (`confidence` 0.0–1.0, bool trap in Python `isinstance(True, int)`—which your `validate_memory` already handles!).
-- **Code work:** `test_memory_crud.py` and `test_personalization_regression.py` covering every decision branch (`AUTO_SAVE`, `ASK_PERMISSION`, `UPDATE`, `REVIEW_CONFLICT`, `DUPLICATE`, `IGNORE`).
-
-### Session 4: Untangling `main.py` into `config/` and `core/` (Typed Tool Contracts)
-- **Concepts taught:** How LLM function calling actually works under the hood with Pydantic JSON schemas; why separating `ToolRegistry`, `ToolExecutor`, `ConversationManager`, and `AgentEngine` makes FastAPI + Voice + Android effortless later; fixing the `contents` assistant-reply bug.
-- **Code work:** Populate `config/settings.py`, `config/prompts.py`, `core/tool_registry.py`, `core/tool_executor.py`, `core/conversation.py`, `intelligence/gemini_client.py`, `core/agent.py`.
-
-### Session 5: Connecting the Brain to Memory + Gemini Loop Regression Tests
-- **Concepts taught:** Dependency injection and **mocking the Gemini client** so we can deterministically test multi-round tool loops, tool argument errors, `MAX_TOOL_ROUNDS`, and memory recall *without* burning API quota on every test run.
-- **Code work:**
-  - Expose Phase-1 Memory & Task tools to Gemini and inject stored memories into `AgentEngine` / `ContextBuilder`.
-  - Write `test_agent_tool_loop.py` with a fake/mocked Gemini client.
-  - **Result:** **v0.5 officially 100% verified & complete!** Ready to begin **v0.6 (Context-Aware Hybrid Intelligence)**.
+### Immediate Next Sessions for Milestone v1.0
+- **Session 10.1 — Safe PC Power Control (`power_action`) + FastAPI Core & Background Job Queue (`interfaces/api/`):**
+  - Add `lock`/`sleep`/`shutdown`/`restart`/`cancel_shutdown` to `tools/system_tools.py` with Tier-2 safety tests.
+  - Build FastAPI REST + WebSocket server, bearer device auth, `background_jobs` worker (talk while Brady works), and live reminder loop.
+- **Session 10.2 — Speaker Verification Voiceprint Lock (`intelligence/speaker_auth.py`):**
+  - Build voice enrollment + cosine similarity check (*"Do I know you? You don't sound familiar."*) + audit logging + two-factor passphrase/approval guard.
+- **Session 10.3 — Windows Live Companion (`interfaces/windows_node/`):**
+  - System Tray app + `Alt+Space` floating overlay + offline `"Hey Brady"` wake word + 8–10s conversation follow-up window + Windows Toast notifications.
+- **Session 10.4 — Flutter Android Client (`mobile/`) + Eval Benchmark Pack (`tests/evals/`):**
+  - Material 3 Chat, Voice, 1-Tap Widget, Approval Inbox, Memory Inspector, Tailscale pairing, plus quantitative evaluation metrics for your Major Project report.
 
 ---
 
@@ -421,4 +443,4 @@ To make your final Major Project submission (thesis/report + viva defense) effor
 
 ---
 
-*Next step whenever you're ready: tell me your thoughts on this updated plan (any features you want to adjust or prioritize), and we'll kick off **Session 1** interactively!*
+*Current stage: Ready to begin **Session 10.1** (`power_action` + FastAPI Core & Background Job Queue) — say the word whenever you want to start!*

@@ -148,6 +148,36 @@
   3. `get_system_info()` assumed `allowed_roots[0]` exists on disk, and `undo_file_action()` could overwrite a newly created file at the old source path.
 - **Fix:** Removed `url` from filesystem `PATH_ARG_KEYS` (SSRF protection lives in `browser_tools.py`), added `target_path` to `PATH_ARG_KEYS`, enforced UTF-8 decoding in `_run_git()`, added existing-root fallback in `get_system_info()`, and used `_unique_destination()` during undo.
 
+### ISSUE-27 — Prefixed Secret Env Vars & Dict Keys Missed by Redaction (`Fixed`)
+- **File:** `core/safety.py`
+- **What went wrong:** `SECRET_PATTERNS` required `\b` directly before `api_key`/`password`/`secret`/`token`, missing `DB_PASSWORD=hunter2` and `OPENAI_API_KEY=...`; `redact_value()` only matched exact key names.
+- **Fix:** Matched prefixed keys (`[A-Za-z0-9_]*(?:api_key|password|secret|token)`), added `+/=` to Bearer tokens, and matched sensitive substrings in `redact_value()`.
+
+### ISSUE-28 — Reminder Timestamps Not Validated or Normalized to UTC (`Fixed`)
+- **Files:** `memory/repositories.py`, `agent/brain.py`
+- **What went wrong:** `create_reminder()` accepted arbitrary strings, and `get_due_reminders()` used lexicographical SQLite string comparisons (`remind_at <= ?`), breaking across `"Z"`, `"+00:00"`, and local offsets like `"+05:30"`.
+- **Fix:** Added `_parse_utc_datetime()` to validate ISO-8601 inputs, normalize to canonical UTC, and compare parsed UTC datetimes in `get_due_reminders()`, plus clean validation in `_manage_reminder()`.
+
+### ISSUE-29 — File Toolkit Symlink Jail, Collision & DB-Rollback Atomicity (`Fixed`)
+- **File:** `tools/file_tools.py`
+- **What went wrong:** `list_directory()` and `plan_organize_directory()` didn't re-verify symlink targets stayed inside `allowed_roots`; `execute_organize_directory()` failed with `FileExistsError` if a loose file matched a category name (e.g. `Other`), and didn't roll back moved files if inserting into `undo_logs` failed; `undo_file_action()` didn't re-validate manifest paths.
+- **Fix:** Added `_is_accessible_entry()` checking `_is_within_allowed_roots`, staged category-colliding files first, rolled back via `_rollback_staged_and_applied()` on DB errors, and re-validated all restored paths in `undo_file_action()`.
+
+### ISSUE-30 — Browser Redirect Substring Spoof, Bounds, UTF-8 Byte Cap & Quarantine Escape (`Fixed`)
+- **File:** `tools/browser_tools.py`
+- **What went wrong:** `_unwrap_ddg_redirect()` used substring `"duckduckgo.com" in netloc`, `_DuckDuckGoLinkParser` matched `"result__a"` as a substring, `search_web()` allowed `max_results <= 0`, `_safe_get()` capped by chars instead of UTF-8 bytes, and `quarantine_web_text()` didn't escape embedded `[UNTRUSTED EXTERNAL WEB CONTENT` markers.
+- **Fix:** Enforced exact/subdomain host matching, `cls.split()` token matching, positive `max_results` validation, UTF-8 byte truncation, and delimiter neutralization in `quarantine_web_text()`.
+
+### ISSUE-31 — Vision & Multimodal Validation Gaps (`Fixed`)
+- **Files:** `tools/computer_tools.py`, `agent/brain.py`
+- **What went wrong:** `capture_screen_png()` didn't guard `max_width <= 0`, `analyze_image_file()` allowed 0-byte images, `_analyze_image_bytes()` didn't validate non-empty bytes/MIME, and `BradyBrain.chat()` / `chat_with_media()` didn't validate empty prompts or oversized/empty media.
+- **Fix:** Added explicit size, empty-buffer, MIME-type, and prompt validation guards across `ComputerToolkit` and `BradyBrain`.
+
+### ISSUE-32 — Unhandled `Ctrl+C` / `EOFError` at Main CLI Prompt (`Fixed`)
+- **File:** `main.py`
+- **What went wrong:** `input("\nYou: ")` sat outside `try...except`, crashing instead of saving the session cleanly on interrupt/EOF.
+- **Fix:** Wrapped the main prompt read in `try...except (KeyboardInterrupt, EOFError)` calling `brain.end_session()` before exiting.
+
 ---
 
 ## Open Issues (Scheduled in Upcoming Sessions)

@@ -104,3 +104,41 @@ def test_open_vscode_and_check_project_with_approval(tmp_path):
     assert len(launched_cmds) == 1
     assert launched_cmds[0][-1] == str(proj.resolve())
     assert "Python" in done.reply
+
+
+def test_power_action_validation_approval_and_cancel(tmp_path):
+    power_calls = []
+
+    def fake_power(action, delay):
+        power_calls.append((action, delay))
+        return {"executed": True, "action": action, "delay_seconds": delay}
+
+    toolkit = SystemToolkit(FileToolkit([tmp_path]), power_runner=fake_power)
+    with pytest.raises(ValueError, match="Unsupported power action"):
+        toolkit.power_action("format_disk")
+
+    with pytest.raises(ValueError, match="between 10 and 3600"):
+        toolkit.power_action("shutdown", delay_seconds=0)
+
+    llm = FakeSystemLLM([
+        FakeResponse(function_calls=[FakeCall("power_action", {"action": "shutdown", "delay_seconds": 30})]),
+        FakeResponse(text="Shutdown scheduled in 30 seconds."),
+        FakeResponse(function_calls=[FakeCall("cancel_pending_shutdown", {})]),
+        FakeResponse(text="Cancelled the scheduled shutdown."),
+    ])
+
+    brain = BradyBrain(llm_client=llm, allowed_roots=[tmp_path], power_runner=fake_power)
+    paused = brain.chat("Shut down my PC")
+    assert paused.approval_request is not None
+    assert paused.approval_request.tool == "power_action"
+    assert power_calls == []
+
+    approved = brain.resolve_pending_tool(approved=True)
+    assert "30 seconds" in approved.reply
+    assert power_calls == [("shutdown", 30)]
+
+    # Cancelling shutdown does NOT block behind Tier-2 confirmation
+    cancelled = brain.chat("Cancel shutdown!")
+    assert cancelled.approval_request is None
+    assert "Cancelled" in cancelled.reply
+    assert power_calls[-1][0] == "cancel_shutdown"

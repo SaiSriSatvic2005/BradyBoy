@@ -44,15 +44,15 @@ PATH_ARG_KEYS = {
 SECRET_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
     re.compile(r"sk-[0-9A-Za-z]{16,}"),
-    re.compile(r"(Bearer\s+)[0-9A-Za-z._\-]{12,}", re.IGNORECASE),
-    # Quoted secret assignments or JSON values, e.g. GEMINI_API_KEY="abc" or "password": "abc"
+    re.compile(r"(Bearer\s+)[0-9A-Za-z._\-+/=]{12,}", re.IGNORECASE),
+    # Quoted secret assignments or JSON values, e.g. DB_PASSWORD="abc" or "api_key": "abc"
     re.compile(
-        r'(["\']?(?:gemini_api_key|api_key|password|secret|token)["\']?\s*[:=]\s*)(["\'])([^"\']+)\2',
+        r'(["\']?[A-Za-z0-9_]*(?:api_key|password|secret|token)["\']?\s*[:=]\s*)(["\'])([^"\']+)\2',
         re.IGNORECASE,
     ),
-    # Unquoted secret assignments, e.g. password=abc or GEMINI_API_KEY=abc
+    # Unquoted secret assignments, e.g. DB_PASSWORD=abc or GEMINI_API_KEY=abc
     re.compile(
-        r'(\b(?:gemini_api_key|api_key|password|secret|token)\s*[:=]\s*)([^\s,;}"\']+)',
+        r'(\b[A-Za-z0-9_]*(?:api_key|password|secret|token)\s*[:=]\s*)([^\s,;}"\']+)',
         re.IGNORECASE,
     ),
 )
@@ -82,13 +82,14 @@ def redact_secrets(text: str) -> str:
 
 def redact_value(value: Any) -> Any:
     """Recursively redact sensitive keys and string values before serialization."""
-    sensitive_keys = {"password", "secret", "token", "api_key", "gemini_api_key"}
+    sensitive_tokens = ("password", "secret", "token", "api_key")
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, dict):
         cleaned = {}
         for k, v in value.items():
-            if str(k).lower() in sensitive_keys and isinstance(v, str) and v:
+            key_lower = str(k).lower()
+            if any(tok in key_lower for tok in sensitive_tokens) and isinstance(v, str) and v:
                 cleaned[k] = "[REDACTED_SECRET]"
             else:
                 cleaned[k] = redact_value(v)

@@ -40,6 +40,8 @@ def verify_database():
             "audit_logs",
             "reminders",
             "undo_logs",
+            "background_jobs",
+            "speaker_profiles",
         }
 
         missing = required_tables - set(tables)

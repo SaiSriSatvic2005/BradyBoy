@@ -24,6 +24,9 @@ class Settings:
     max_tool_rounds: int = int(os.getenv("BRADY_MAX_TOOL_ROUNDS", "5"))
     project_root: Path = PROJECT_ROOT
     allowed_file_roots: tuple[Path, ...] = _load_allowed_roots()
+    api_token: str = os.getenv("BRADY_API_TOKEN", "")
+    api_host: str = os.getenv("BRADY_API_HOST", "127.0.0.1")
+    api_port: int = int(os.getenv("BRADY_API_PORT", "8765"))
 
 
 settings = Settings()

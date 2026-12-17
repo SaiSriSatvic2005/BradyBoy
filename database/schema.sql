@@ -208,3 +208,31 @@ CREATE TABLE IF NOT EXISTS undo_logs (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     reverted_at TEXT
 );
+
+
+-- ==========================================
+-- v1.0 BACKGROUND JOBS & VOICEPRINT TABLES
+-- ==========================================
+
+CREATE TABLE IF NOT EXISTS background_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    result_text TEXT,
+    error_text TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    started_at TEXT,
+    completed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_background_jobs_status
+    ON background_jobs(status);
+
+CREATE TABLE IF NOT EXISTS speaker_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    label TEXT NOT NULL UNIQUE,
+    embedding_json TEXT NOT NULL,
+    sample_count INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);

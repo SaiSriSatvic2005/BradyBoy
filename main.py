@@ -2,6 +2,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 from agent.brain import BradyBrain
+from intelligence.voice import VoiceAssistant
 from memory.database import get_connection
 
 from personalization.pending_preference_manager import (
@@ -107,11 +108,13 @@ def handle_preference_confirmation(pending_id, user_input):
 
 def run_brady():
     print("\n==========================")
-    print("       BRADY v0.8")
+    print("       BRADY v0.9")
     print("==========================")
-    print("Type 'exit' to quit.")
+    print("Type 'exit' to quit. Optional: '/voice <audio_path>' or '/speak' to toggle TTS.")
 
     brain = BradyBrain()
+    voice = VoiceAssistant(brain)
+    speak_enabled = False
     briefing = brain.get_startup_briefing()
     if briefing:
         print("\n[WELCOME BACK]\n" + briefing)
@@ -125,7 +128,12 @@ def run_brady():
             active_pending_id = None
 
     while True:
-        user_input = input("\nYou: ").strip()
+        try:
+            user_input = input("\nYou: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            brain.end_session()
+            print("\nBrady: Shutting down. Goodbye!")
+            break
         if not user_input:
             continue
 
@@ -148,18 +156,32 @@ def run_brady():
             if confirmation_result in {"resolved", "deferred"}:
                 continue
 
-        new_pending_ids = process_user_interaction(user_input, brain)
-        if new_pending_ids:
-            pending_ids.extend(new_pending_ids)
-            if active_pending_id is None:
-                active_pending_id = pending_ids.pop(0)
-                if not show_preference_request(active_pending_id):
-                    active_pending_id = None
+        if user_input.lower() == "/speak":
+            speak_enabled = not speak_enabled
+            print(f"Brady: Voice output is now {'ON' if speak_enabled else 'OFF'}.")
+            continue
+
+        is_voice_cmd = user_input.lower().startswith("/voice ")
+        if not is_voice_cmd:
+            new_pending_ids = process_user_interaction(user_input, brain)
+            if new_pending_ids:
+                pending_ids.extend(new_pending_ids)
+                if active_pending_id is None:
+                    active_pending_id = pending_ids.pop(0)
+                    if not show_preference_request(active_pending_id):
+                        active_pending_id = None
 
         try:
-            turn = brain.chat(user_input)
+            if is_voice_cmd:
+                audio_path = user_input[7:].strip().strip('"').strip("'")
+                voice_res = voice.handle_voice_file(audio_path, speak_reply=False)
+                turn = voice_res.turn
+            else:
+                turn = brain.chat(user_input)
 
             while turn.approval_request is not None:
+                if speak_enabled:
+                    voice.finalize_voice_turn(turn, speak_reply=True)
                 req = turn.approval_request
                 print(f"\n[APPROVAL REQUIRED] Tool: {req.tool} | Args: {req.args}")
                 print(f"Reason: {req.reason}")
@@ -172,6 +194,8 @@ def run_brady():
                 print(f"\n[TOOL SELECTED] {event['tool']}")
                 print("[TOOL RESULT]", event["result"])
             print("\nBrady:", turn.reply)
+            if speak_enabled:
+                voice.finalize_voice_turn(turn, speak_reply=True)
         except (KeyboardInterrupt, EOFError):
             brain.cancel_pending_tool()
             print("\nBrady: Action cancelled.")
