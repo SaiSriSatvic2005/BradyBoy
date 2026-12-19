@@ -54,5 +54,26 @@ class ConversationManager:
     def truncate(self, length: int) -> None:
         del self.contents[length:]
 
+    def prune_media_blobs(self) -> int:
+        """Replace heavy inline audio/image bytes in history with compact text markers."""
+        pruned = 0
+        for msg in self.contents:
+            if not getattr(msg, "parts", None):
+                continue
+            new_parts: list[types.Part] = []
+            changed = False
+            for part in msg.parts:
+                inline = getattr(part, "inline_data", None)
+                if inline is not None and getattr(inline, "data", None):
+                    mime = getattr(inline, "mime_type", None) or "media"
+                    new_parts.append(types.Part.from_text(text=f"[Processed {mime} attachment]"))
+                    changed = True
+                    pruned += 1
+                else:
+                    new_parts.append(part)
+            if changed:
+                msg.parts = new_parts
+        return pruned
+
     def clear(self) -> None:
         self.contents.clear()

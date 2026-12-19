@@ -1,5 +1,7 @@
+from pathlib import Path
 import re
 
+from memory.database import get_db_path
 from memory.memory_manager import retrieve_memory
 from memory.repositories import ProjectRepository, SessionRepository, TaskRepository
 
@@ -14,6 +16,47 @@ class ContextBuilder:
 
     def __init__(self, max_chars: int = 3000):
         self.max_chars = max_chars
+        self._cached_stamp: tuple[object, ...] | None = None
+        self._cached_snapshot: tuple[list[dict], list[dict], list[dict], list[dict]] | None = None
+
+    def invalidate(self) -> None:
+        self._cached_stamp = None
+        self._cached_snapshot = None
+
+    @staticmethod
+    def _db_stamp() -> tuple[object, ...] | None:
+        target = get_db_path()
+        if target == ":memory:":
+            return None
+        db_file = Path(target)
+        wal_file = Path(f"{db_file}-wal")
+        try:
+            st = db_file.stat()
+            wal_st = wal_file.stat() if wal_file.exists() else None
+            return (
+                str(db_file),
+                st.st_mtime_ns,
+                st.st_size,
+                wal_st.st_mtime_ns if wal_st else 0,
+                wal_st.st_size if wal_st else 0,
+            )
+        except OSError:
+            return None
+
+    def _load_snapshot(self) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+        stamp = self._db_stamp()
+        if stamp is not None and stamp == self._cached_stamp and self._cached_snapshot is not None:
+            return self._cached_snapshot
+
+        memories = [dict(row) for row in retrieve_memory()]
+        projects = ProjectRepository.list_projects(status="active")[:5]
+        tasks = TaskRepository.list_tasks(status="pending")[:8]
+        summaries = SessionRepository.get_recent_summaries(limit=5)
+        snapshot = (memories, projects, tasks, summaries)
+        if stamp is not None:
+            self._cached_stamp = stamp
+            self._cached_snapshot = snapshot
+        return snapshot
 
     def _score_text(self, query_tokens: set[str], candidate_text: str) -> int:
         if not query_tokens:
@@ -24,8 +67,9 @@ class ContextBuilder:
         query_tokens = _tokenize(user_query)
         sections: list[str] = []
 
+        memories, projects, tasks, summaries = self._load_snapshot()
+
         # 1. Core user memories (relevant ones ranked first)
-        memories = [dict(row) for row in retrieve_memory()]
         if memories:
             ranked_memories = sorted(
                 memories,
@@ -41,7 +85,6 @@ class ContextBuilder:
                 sections.append("Saved Preferences & Facts:\n" + "\n".join(lines))
 
         # 2. Active projects and latest progress
-        projects = ProjectRepository.list_projects(status="active")[:5]
         if projects:
             lines = []
             for p in projects:
@@ -50,7 +93,6 @@ class ContextBuilder:
             sections.append("Active Projects:\n" + "\n".join(lines))
 
         # 3. Pending tasks
-        tasks = TaskRepository.list_tasks(status="pending")[:8]
         if tasks:
             lines = []
             for t in tasks:
@@ -59,7 +101,6 @@ class ContextBuilder:
             sections.append("Pending Tasks:\n" + "\n".join(lines))
 
         # 4. Recent session summaries ("What was I working on yesterday?")
-        summaries = SessionRepository.get_recent_summaries(limit=5)
         if summaries:
             ranked_summaries = sorted(
                 summaries,

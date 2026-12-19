@@ -1,12 +1,37 @@
+from contextlib import contextmanager
 import json
 import re
 import sqlite3
+import threading
 import warnings
 from dataclasses import dataclass
 from typing import Any
 
 from config.settings import settings
 from memory.database import get_connection
+
+
+class ApprovalRequiredError(PermissionError):
+    """Raised by a tool handler when a specific runtime target requires user confirmation."""
+
+
+_approval_local = threading.local()
+
+
+def is_tool_approved() -> bool:
+    """Return True only when the current ToolExecutor invocation has explicit user approval."""
+    return bool(getattr(_approval_local, "approved", False))
+
+
+@contextmanager
+def tool_approval_context(approved: bool):
+    """Scope explicit user approval to the active ToolExecutor invocation only."""
+    prev = getattr(_approval_local, "approved", False)
+    _approval_local.approved = bool(approved)
+    try:
+        yield
+    finally:
+        _approval_local.approved = prev
 
 
 VALID_RISK_TIERS = {

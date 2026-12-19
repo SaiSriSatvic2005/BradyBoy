@@ -1,0 +1,453 @@
+import base64
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from typing import Callable
+
+from PIL import Image, ImageDraw
+import requests
+
+from config.settings import APP_ROOT, IS_PACKAGED, PROJECT_ROOT, settings
+from core.safety import redact_secrets
+
+
+PACKAGED_DESKTOP_EXE = APP_ROOT / "ui" / "brady_mobile.exe"
+PACKAGED_SIBLING_EXE = APP_ROOT / "brady_mobile.exe"
+DEFAULT_DESKTOP_EXE = (
+    PROJECT_ROOT
+    / "mobile"
+    / "build"
+    / "windows"
+    / "x64"
+    / "runner"
+    / "Release"
+    / "brady_mobile.exe"
+)
+DEBUG_DESKTOP_EXE = (
+    PROJECT_ROOT
+    / "mobile"
+    / "build"
+    / "windows"
+    / "x64"
+    / "runner"
+    / "Debug"
+    / "brady_mobile.exe"
+)
+
+
+def find_desktop_executable() -> Path | None:
+    for candidate in (PACKAGED_DESKTOP_EXE, PACKAGED_SIBLING_EXE, DEFAULT_DESKTOP_EXE, DEBUG_DESKTOP_EXE):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def create_tray_icon_image(active: bool = False) -> Image.Image:
+    """Load the Brady sloth silhouette tray icon (falling back to generated badge if missing)."""
+    size = 64
+    candidates = [
+        APP_ROOT / "Brady.ico",
+        APP_ROOT / "_internal" / "packaging" / "Brady.ico",
+        APP_ROOT / "packaging" / "Brady_tray.png",
+        APP_ROOT / "packaging" / "Brady.ico",
+        PROJECT_ROOT / "packaging" / "Brady_tray.png",
+        PROJECT_ROOT / "packaging" / "Brady.ico",
+    ]
+    for path in candidates:
+        if path.is_file():
+            try:
+                img = Image.open(path).convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+                if active:
+                    draw = ImageDraw.Draw(img)
+                    draw.rounded_rectangle((1, 1, size - 2, size - 2), radius=14, outline=(34, 211, 238, 255), width=4)
+                return img
+            except Exception:
+                continue
+
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    bg = (14, 116, 144, 255) if active else (49, 46, 129, 255)
+    ring = (34, 211, 238, 255) if active else (129, 140, 248, 255)
+    draw.ellipse((4, 4, size - 4, size - 4), fill=bg, outline=ring, width=4)
+    draw.rectangle((21, 18, 27, 46), fill=(255, 255, 255, 255))
+    draw.pieslice((24, 18, 43, 33), -90, 90, fill=(255, 255, 255, 255))
+    draw.pieslice((24, 31, 45, 46), -90, 90, fill=(255, 255, 255, 255))
+    return img
+
+
+def show_windows_toast(title: str, body: str) -> bool:
+    """Display a non-blocking Windows toast notification safely via UTF-8 Base64 PowerShell."""
+    if sys.platform != "win32":
+        return False
+    clean_title = redact_secrets((title or "Brady AI").strip())[:120]
+    clean_body = redact_secrets((body or "").strip())[:240]
+    t_b64 = base64.b64encode(clean_title.encode("utf-8")).decode("ascii")
+    b_b64 = base64.b64encode(clean_body.encode("utf-8")).decode("ascii")
+    ps = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; "
+        f"$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{t_b64}')); "
+        f"$b = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b_b64}')); "
+        "$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
+        "$nodes = $xml.GetElementsByTagName('text'); "
+        "$nodes.Item(0).AppendChild($xml.CreateTextNode($t)) | Out-Null; "
+        "$nodes.Item(1).AppendChild($xml.CreateTextNode($b)) | Out-Null; "
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Brady.Desktop').Show($toast)"
+    )
+    try:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            timeout=6,
+            creationflags=creation_flags,
+            shell=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+class GlobalHotkeyListener:
+    """Win32 RegisterHotKey listener for Alt+Space (with Ctrl+Alt+Space fallback)."""
+
+    WM_HOTKEY = 0x0312
+    WM_QUIT = 0x0012
+    MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
+    MOD_NOREPEAT = 0x4000
+    VK_SPACE = 0x20
+
+    def __init__(self, on_trigger: Callable[[], None]):
+        self.on_trigger = on_trigger
+        self._thread: threading.Thread | None = None
+        self._thread_id: int | None = None
+        self._stop = threading.Event()
+        self.registered_label = "Alt+Space"
+
+    def start(self) -> None:
+        if sys.platform != "win32" or (self._thread and self._thread.is_alive()):
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="brady-hotkey")
+        self._thread.start()
+
+    def _run(self) -> None:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        self._thread_id = int(kernel32.GetCurrentThreadId())
+
+        hotkey_id = 1
+        ok = bool(user32.RegisterHotKey(None, hotkey_id, self.MOD_ALT | self.MOD_NOREPEAT, self.VK_SPACE))
+        if not ok:
+            self.registered_label = "Ctrl+Alt+Space"
+            ok = bool(
+                user32.RegisterHotKey(
+                    None,
+                    hotkey_id,
+                    self.MOD_CONTROL | self.MOD_ALT | self.MOD_NOREPEAT,
+                    self.VK_SPACE,
+                )
+            )
+        if not ok:
+            return
+
+        msg = wintypes.MSG()
+        try:
+            while not self._stop.is_set():
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret <= 0:
+                    break
+                if msg.message == self.WM_HOTKEY:
+                    try:
+                        self.on_trigger()
+                    except Exception:
+                        pass
+        finally:
+            user32.UnregisterHotKey(None, hotkey_id)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if sys.platform == "win32" and self._thread_id is not None:
+            try:
+                ctypes.windll.user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
+            except Exception:
+                pass
+
+
+class BradyDesktopHost:
+    """
+    Coordinates the Brady FastAPI Core process, Flutter Windows Desktop UI,
+    System Tray icon, and Alt+Space global hotkey.
+    """
+
+    def __init__(
+        self,
+        api_url: str | None = None,
+        api_token: str | None = None,
+        desktop_exe: Path | None = None,
+    ):
+        host = "127.0.0.1" if settings.api_host in {"0.0.0.0", "::"} else settings.api_host
+        self.api_url = (api_url or f"http://{host}:{settings.api_port}").rstrip("/")
+        self.api_token = (api_token if api_token is not None else settings.api_token).strip()
+        if not self.api_token:
+            raise ValueError("BRADY_API_TOKEN must be configured in .env before launching Brady Desktop.")
+        self.desktop_exe = desktop_exe or find_desktop_executable()
+        self._core_proc: subprocess.Popen | None = None
+        self._ui_proc: subprocess.Popen | None = None
+        self._tray = None
+        self._hotkey = GlobalHotkeyListener(self.open_or_focus_ui)
+
+    @property
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_token}"}
+
+    def is_core_healthy(self) -> bool:
+        try:
+            resp = requests.get(f"{self.api_url}/health", timeout=1.5)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    def ensure_core_running(self, timeout_seconds: float = 25.0) -> None:
+        if self.is_core_healthy():
+            try:
+                auth_resp = requests.get(
+                    f"{self.api_url}/voice/status",
+                    headers=self._headers,
+                    timeout=2.5,
+                )
+                if auth_resp.status_code in {401, 403}:
+                    raise RuntimeError(
+                        f"Another Brady Core instance is already running at {self.api_url} "
+                        "with a DIFFERENT BRADY_API_TOKEN (for example, dev repo server vs installed Brady.exe). "
+                        "Close the other Brady instance and relaunch."
+                    )
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            return
+        if IS_PACKAGED:
+            cmd = [str(Path(sys.executable).resolve()), "--core"]
+        else:
+            python_exe = Path(sys.executable)
+            if python_exe.name.lower() == "pythonw.exe":
+                candidate = python_exe.with_name("python.exe")
+                if candidate.is_file():
+                    python_exe = candidate
+            cmd = [str(python_exe), "-m", "interfaces.api"]
+        env = {
+            **os.environ,
+            "BRADY_API_TOKEN": self.api_token,
+            "BRADY_DATA_DIR": str(PROJECT_ROOT),
+            "BRADY_DB_PATH": str(PROJECT_ROOT / "database" / "brady_memory.db"),
+        }
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        log_dir = PROJECT_ROOT / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        core_log = open(log_dir / "desktop_core.log", "a", encoding="utf-8", errors="replace")
+        try:
+            self._core_proc = subprocess.Popen(
+                cmd,
+                cwd=str(PROJECT_ROOT),
+                env=env,
+                stdout=core_log,
+                stderr=subprocess.STDOUT,
+                creationflags=creation_flags,
+                shell=False,
+            )
+        finally:
+            core_log.close()
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if self.is_core_healthy():
+                return
+            if self._core_proc.poll() is not None:
+                raise RuntimeError(
+                    f"Brady FastAPI Core exited unexpectedly during startup (check {log_dir / 'desktop_core.log'})."
+                )
+            time.sleep(0.25)
+        raise TimeoutError("Timed out waiting for Brady FastAPI Core to become ready.")
+
+    def open_or_focus_ui(self) -> None:
+        try:
+            from tools.window_tools import WindowToolkit
+
+            win_tk = WindowToolkit()
+            for win in win_tk.list_open_windows():
+                proc = str(win.get("process_name") or "").lower()
+                title = str(win.get("title") or "").strip()
+                if proc in {"brady_mobile.exe", "brady.exe"} or title == "Brady AI Assistant":
+                    win_tk.backend.focus_handle(int(win["handle"]))
+                    return
+        except Exception:
+            pass
+
+        exe = self.desktop_exe or find_desktop_executable()
+        if exe is None or not exe.is_file():
+            show_windows_toast(
+                "Brady Desktop UI Missing",
+                "Run 'flutter build windows --release' inside mobile/ first.",
+            )
+            return
+
+        if self._ui_proc is not None and self._ui_proc.poll() is None:
+            return
+
+        env = {
+            **os.environ,
+            "BRADY_API_URL": self.api_url,
+            "BRADY_API_TOKEN": self.api_token,
+            "BRADY_DATA_DIR": str(PROJECT_ROOT),
+        }
+        self._ui_proc = subprocess.Popen([str(exe)], cwd=str(exe.parent), env=env, shell=False)
+
+    def toggle_live_mic(self) -> bool:
+        try:
+            st = requests.get(f"{self.api_url}/voice/status", headers=self._headers, timeout=4).json()
+            running = bool(st.get("live_running"))
+            endpoint = "/voice/live/stop" if running else "/voice/live/start"
+            res = requests.post(f"{self.api_url}{endpoint}", headers=self._headers, timeout=6).json()
+            new_state = bool(res.get("live_running"))
+            if self._tray is not None:
+                self._tray.icon = create_tray_icon_image(active=new_state)
+            show_windows_toast(
+                "Brady Live Mic",
+                "Always-on listening is ACTIVE." if new_state else "Live listening paused.",
+            )
+            return new_state
+        except Exception as err:
+            show_windows_toast("Brady Voice Error", str(err))
+            return False
+
+    def trigger_single_mic_turn(self) -> None:
+        def _worker():
+            try:
+                requests.post(f"{self.api_url}/voice/mic", json={}, headers=self._headers, timeout=45)
+            except Exception as err:
+                show_windows_toast("Brady Mic Error", str(err))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def shutdown(self) -> None:
+        self._hotkey.stop()
+        try:
+            requests.post(f"{self.api_url}/voice/live/stop", headers=self._headers, timeout=2)
+        except Exception:
+            pass
+        if self._ui_proc is not None and self._ui_proc.poll() is None:
+            try:
+                self._terminate_tree(self._ui_proc)
+            except Exception:
+                pass
+        if self._core_proc is not None and self._core_proc.poll() is None:
+            try:
+                self._terminate_tree(self._core_proc)
+            except Exception:
+                pass
+        if self._tray is not None:
+            try:
+                self._tray.stop()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _terminate_tree(proc: subprocess.Popen) -> None:
+        pid = getattr(proc, "pid", None)
+        children = []
+        if isinstance(pid, int) and pid > 0:
+            try:
+                import psutil
+
+                children = psutil.Process(pid).children(recursive=True)
+            except Exception:
+                children = []
+
+        proc.terminate()
+        for child in children:
+            try:
+                child.terminate()
+            except Exception:
+                pass
+
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+        if sys.platform == "win32" and isinstance(pid, int) and pid > 0:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=4,
+                    creationflags=creation_flags,
+                    shell=False,
+                )
+            except Exception:
+                pass
+            for child in children:
+                try:
+                    if child.is_running():
+                        child.kill()
+                except Exception:
+                    pass
+
+    def run(self, open_ui_on_start: bool = True) -> None:
+        import pystray
+
+        self.ensure_core_running()
+        self._hotkey.start()
+        if open_ui_on_start:
+            self.open_or_focus_ui()
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Open Brady", lambda _icon, _item: self.open_or_focus_ui(), default=True),
+            pystray.MenuItem("Toggle Live Mic", lambda _icon, _item: self.toggle_live_mic()),
+            pystray.MenuItem("1-Turn Voice Command", lambda _icon, _item: self.trigger_single_mic_turn()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit Brady", lambda _icon, _item: self.shutdown()),
+        )
+        self._tray = pystray.Icon(
+            "brady_desktop",
+            create_tray_icon_image(active=False),
+            f"Brady AI ({self._hotkey.registered_label} to open)",
+            menu,
+        )
+        try:
+            self._tray.run()
+        finally:
+            self.shutdown()
+
+
+def main() -> None:
+    log_dir = PROJECT_ROOT / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "desktop_host.log"
+    if sys.stdout is None or sys.stderr is None:
+        stream = open(log_file, "a", encoding="utf-8", errors="replace")
+        if sys.stdout is None:
+            sys.stdout = stream
+        if sys.stderr is None:
+            sys.stderr = stream
+    try:
+        host = BradyDesktopHost()
+        host.run(open_ui_on_start=True)
+    except Exception as err:
+        import traceback
+
+        traceback.print_exc()
+        show_windows_toast("Brady Desktop Error", redact_secrets(str(err)))
+        raise
+
+
+if __name__ == "__main__":
+    main()

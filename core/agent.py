@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Any
+import uuid
 
 from google.genai import types
 
@@ -31,6 +32,8 @@ class _PendingToolBatch:
     memory_summary: str
     tool_rounds: int
     tool_events: list[dict[str, Any]]
+    approval_info: PendingApprovalInfo | None = None
+    approval_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
 
 @dataclass
@@ -79,6 +82,11 @@ class AgentEngine:
             tool_events.append({"tool": call.name, "args": raw_args, "result": result})
 
             if result.get("approval_required"):
+                info = PendingApprovalInfo(
+                    tool=call.name,
+                    args=result["args"],
+                    reason=result["reason"],
+                )
                 self._pending_batch = _PendingToolBatch(
                     checkpoint=checkpoint,
                     model_content=model_content,
@@ -88,16 +96,13 @@ class AgentEngine:
                     memory_summary=memory_summary,
                     tool_rounds=tool_rounds,
                     tool_events=tool_events,
+                    approval_info=info,
                 )
                 return AgentTurnResult(
                     reply=result["reason"],
                     tool_rounds=tool_rounds,
                     tool_events=tool_events,
-                    approval_request=PendingApprovalInfo(
-                        tool=call.name,
-                        args=result["args"],
-                        reason=result["reason"],
-                    ),
+                    approval_request=info,
                 )
 
             completed_responses.append(
@@ -143,7 +148,7 @@ class AgentEngine:
         tool_rounds: int,
         tool_events: list[dict[str, Any]],
     ) -> AgentTurnResult:
-        while getattr(response, "function_calls", None):
+        if getattr(response, "function_calls", None):
             tool_rounds += 1
             if tool_rounds > self.max_rounds:
                 limit_reply = "I reached the maximum tool execution rounds."
@@ -275,9 +280,32 @@ class AgentEngine:
             self.conversation.truncate(batch.checkpoint)
             raise
 
-    def cancel_pending_approval(self) -> None:
-        """Abort a paused approval turn and roll back uncommitted user messages cleanly."""
+    def pending_approval_id(self) -> str | None:
+        """Return unique ID of the currently paused Tier-2 approval batch, if any."""
+        return self._pending_batch.approval_id if self._pending_batch is not None else None
+
+    def pending_approval_info(self) -> PendingApprovalInfo | None:
+        """Return metadata for the currently paused Tier-2 approval batch, if any."""
+        if self._pending_batch is None:
+            return None
+        if self._pending_batch.approval_info is not None:
+            return self._pending_batch.approval_info
+        call = self._pending_batch.pending_call
+        raw_args = dict(call.args) if getattr(call, "args", None) else {}
+        return PendingApprovalInfo(
+            tool=call.name,
+            args=raw_args,
+            reason=f"Tool '{call.name}' requires explicit user approval before execution.",
+        )
+
+    def cancel_pending_approval(self, context_note: str | None = None) -> None:
+        """Abort a paused approval turn and roll back uncommitted tool calls cleanly."""
         if self._pending_batch is not None:
             checkpoint = self._pending_batch.checkpoint
             self._pending_batch = None
-            self.conversation.truncate(checkpoint)
+            if context_note and self.conversation.length() > checkpoint:
+                # Keep the user's request turn + a brief model note so follow-up replies keep context.
+                self.conversation.truncate(checkpoint + 1)
+                self.conversation.add_model_text(context_note)
+            else:
+                self.conversation.truncate(checkpoint)

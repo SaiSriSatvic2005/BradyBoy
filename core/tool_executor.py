@@ -5,8 +5,17 @@ import time
 from typing import Any
 from pydantic import ValidationError
 
-from core.safety import AuditLogger, SafetyPolicyEngine, redact_secrets
+from core.safety import (
+    ApprovalRequiredError,
+    AuditLogger,
+    SafetyPolicyEngine,
+    redact_secrets,
+    tool_approval_context,
+)
 from core.tool_registry import ToolRegistry
+
+
+SESSION_CACHEABLE_APPROVAL_TOOLS = {"analyze_screen"}
 
 
 def to_json_safe(value: Any) -> Any:
@@ -38,6 +47,7 @@ class ToolExecutor:
         self.registry = registry
         self.safety = safety or SafetyPolicyEngine()
         self.audit = audit_logger or AuditLogger()
+        self._session_approved_tools: set[str] = set()
 
     def execute(
         self,
@@ -72,12 +82,14 @@ class ToolExecutor:
             self.audit.record(tool_name, spec.risk_tier, "error", args_dict, error_msg)
             return {"success": False, "error": error_msg}
 
+        effective_approved = bool(approved) or (tool_name in self._session_approved_tools)
+
         # 2. Enforce 4-tier safety & secret-access rules
         decision = self.safety.evaluate(
             risk_tier=spec.risk_tier,
             tool_name=tool_name,
             args=clean_args,
-            approved=approved,
+            approved=effective_approved,
             checks_paths=spec.checks_paths,
         )
 
@@ -97,21 +109,37 @@ class ToolExecutor:
                 "reason": decision.reason,
             }
 
+        if approved and tool_name in SESSION_CACHEABLE_APPROVAL_TOOLS:
+            self._session_approved_tools.add(tool_name)
+
         # 3. Execute handler with timing & audit telemetry
         start = time.perf_counter()
         try:
-            raw_result = spec.handler(**clean_args)
+            with tool_approval_context(effective_approved):
+                raw_result = spec.handler(**clean_args)
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             safe_result = to_json_safe(raw_result)
             self.audit.record(
                 tool_name,
                 spec.risk_tier,
-                "approved" if approved else "allowed",
+                "approved" if effective_approved else "allowed",
                 clean_args,
                 "ok",
                 duration_ms=elapsed_ms,
             )
             return {"success": True, "result": safe_result}
+        except ApprovalRequiredError as error:
+            reason = redact_secrets(str(error))
+            self.audit.record(
+                tool_name, "SENSITIVE", "approval_required", clean_args, reason
+            )
+            return {
+                "success": False,
+                "approval_required": True,
+                "tool": tool_name,
+                "args": to_json_safe(clean_args),
+                "reason": reason,
+            }
         except Exception as error:
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             safe_error = redact_secrets(str(error))

@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import json
+import math
 from typing import Any
 from memory.database import get_connection
 
@@ -15,6 +17,12 @@ def _parse_utc_datetime(timestamp_str: str) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _validate_positive_limit(limit: int) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit must be a positive integer.")
+    return limit
 
 
 class SessionRepository:
@@ -60,6 +68,7 @@ class SessionRepository:
 
     @staticmethod
     def get_session_messages(session_id: int, limit: int = 50) -> list[dict[str, Any]]:
+        _validate_positive_limit(limit)
         conn = get_connection()
         try:
             rows = conn.execute(
@@ -99,6 +108,7 @@ class SessionRepository:
 
     @staticmethod
     def get_recent_summaries(limit: int = 5) -> list[dict[str, Any]]:
+        _validate_positive_limit(limit)
         conn = get_connection()
         try:
             rows = conn.execute(
@@ -208,6 +218,7 @@ class ProjectRepository:
 
     @staticmethod
     def get_recent_project_updates(limit: int = 10) -> list[dict[str, Any]]:
+        _validate_positive_limit(limit)
         conn = get_connection()
         try:
             rows = conn.execute(
@@ -243,11 +254,12 @@ class TaskRepository:
         if not isinstance(title, str) or not title.strip():
             raise ValueError("Task title cannot be empty.")
 
+        clean_deadline = deadline.strip() or None if isinstance(deadline, str) else deadline
         conn = get_connection()
         try:
             cursor = conn.execute(
                 "INSERT INTO tasks (title, description, deadline) VALUES (?, ?, ?)",
-                (title.strip(), description, deadline),
+                (title.strip(), description, clean_deadline),
             )
             conn.commit()
             return cursor.lastrowid
@@ -477,6 +489,7 @@ class BackgroundJobRepository:
 
     @staticmethod
     def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
+        _validate_positive_limit(limit)
         conn = get_connection()
         try:
             rows = conn.execute(
@@ -489,5 +502,107 @@ class BackgroundJobRepository:
                 (limit,),
             ).fetchall()
             return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
+class SpeakerProfileRepository:
+    """Stores the single enrolled owner voiceprint embedding for speaker verification."""
+
+    @staticmethod
+    def count_profiles() -> int:
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM speaker_profiles").fetchone()
+            return int(row["cnt"]) if row else 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def upsert_profile(
+        label: str = "owner",
+        embedding: list[float] | None = None,
+        sample_count: int = 1,
+    ) -> int:
+        clean_label = (label or "").strip()
+        if not clean_label:
+            raise ValueError("Speaker label cannot be empty.")
+        if clean_label != "owner":
+            raise PermissionError("Only a single 'owner' voiceprint is allowed.")
+        if not isinstance(embedding, list) or not embedding:
+            raise ValueError("Voiceprint embedding must be a non-empty list.")
+        cleaned_embedding: list[float] = []
+        for value in embedding:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError("Voiceprint embedding values must be finite numbers.")
+            cleaned_embedding.append(float(value))
+        if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count <= 0:
+            raise ValueError("sample_count must be a positive integer.")
+
+        payload = json.dumps(cleaned_embedding)
+        conn = get_connection()
+        try:
+            conn.execute("DELETE FROM speaker_profiles WHERE label != 'owner'")
+            conn.execute(
+                """
+                INSERT INTO speaker_profiles (label, embedding_json, sample_count)
+                VALUES (?, ?, ?)
+                ON CONFLICT(label) DO UPDATE SET
+                    embedding_json = excluded.embedding_json,
+                    sample_count = excluded.sample_count,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (clean_label, payload, sample_count),
+            )
+            row = conn.execute(
+                "SELECT id FROM speaker_profiles WHERE label = ?",
+                (clean_label,),
+            ).fetchone()
+            conn.commit()
+            return int(row["id"])
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_profile(label: str = "owner") -> dict[str, Any] | None:
+        clean_label = (label or "").strip()
+        if not clean_label:
+            raise ValueError("Speaker label cannot be empty.")
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                """
+                SELECT id, label, embedding_json, sample_count, created_at, updated_at
+                FROM speaker_profiles
+                WHERE label = ?
+                """,
+                (clean_label,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "id": row["id"],
+                "label": row["label"],
+                "embedding": json.loads(row["embedding_json"]),
+                "sample_count": row["sample_count"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+        finally:
+            conn.close()
+
+    @staticmethod
+    def delete_profile(label: str = "owner") -> bool:
+        clean_label = (label or "").strip()
+        if not clean_label:
+            raise ValueError("Speaker label cannot be empty.")
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                "DELETE FROM speaker_profiles WHERE label = ?",
+                (clean_label,),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
         finally:
             conn.close()

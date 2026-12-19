@@ -1,0 +1,227 @@
+import 'package:flutter/material.dart';
+import '../services/brady_api_client.dart';
+
+class ApprovalsScreen extends StatefulWidget {
+  final BradyApiClient client;
+  final int connectionVersion;
+  final bool isActive;
+  final Map<String, dynamic>? pendingToolApproval;
+  final ValueChanged<Map<String, dynamic>?> onPendingToolChanged;
+
+  const ApprovalsScreen({
+    super.key,
+    required this.client,
+    this.connectionVersion = 0,
+    this.isActive = false,
+    required this.pendingToolApproval,
+    required this.onPendingToolChanged,
+  });
+
+  @override
+  State<ApprovalsScreen> createState() => _ApprovalsScreenState();
+}
+
+class _ApprovalsScreenState extends State<ApprovalsScreen> {
+  List<dynamic> _pendingPrefs = const [];
+  bool _loading = false;
+  String? _statusMsg;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshPreferences();
+  }
+
+  @override
+  void didUpdateWidget(covariant ApprovalsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.connectionVersion != oldWidget.connectionVersion ||
+        (widget.isActive && !oldWidget.isActive)) {
+      _refreshPreferences();
+    }
+  }
+
+  Future<void> _refreshPreferences() async {
+    setState(() {
+      _loading = true;
+      _statusMsg = null;
+    });
+    try {
+      final results = await Future.wait([
+        widget.client.listPendingPreferences(),
+        widget.client.getPendingApproval().catchError((_) => null),
+      ]);
+      if (!mounted) return;
+      setState(() => _pendingPrefs = results[0] as List<dynamic>);
+      widget.onPendingToolChanged(results[1] as Map<String, dynamic>?);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _statusMsg = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _resolveTool(bool approved) async {
+    setState(() => _loading = true);
+    try {
+      final turn = await widget.client.resolveToolApproval(approved);
+      if (!mounted) return;
+      widget.onPendingToolChanged(turn.approvalRequest);
+      setState(() => _statusMsg = turn.reply);
+    } catch (e) {
+      if (!mounted) return;
+      final isStaleApproval =
+          (e is BradyApiException && e.statusCode == 409) ||
+          e.toString().contains('No pending tool approval');
+      if (isStaleApproval) {
+        widget.onPendingToolChanged(null);
+        setState(() => _statusMsg = 'No pending tool approval remained.');
+      } else {
+        setState(() => _statusMsg = e.toString());
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _resolvePreference(int pendingId, String choice) async {
+    setState(() => _loading = true);
+    try {
+      final res = await widget.client.resolvePreference(pendingId, choice);
+      if (!mounted) return;
+      setState(() => _statusMsg = (res['message'] ?? 'Updated').toString());
+      await _refreshPreferences();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _statusMsg = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final toolReq = widget.pendingToolApproval;
+
+    return RefreshIndicator(
+      onRefresh: _refreshPreferences,
+      child: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          if (_loading) const LinearProgressIndicator(),
+          if (_statusMsg != null)
+            Card(
+              color: Theme.of(context).colorScheme.secondaryContainer,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(_statusMsg!),
+              ),
+            ),
+          Row(
+            children: [
+              Expanded(
+                child: Text('Sensitive Tool Actions', style: Theme.of(context).textTheme.titleMedium),
+              ),
+              IconButton(
+                tooltip: 'Refresh approvals',
+                icon: const Icon(Icons.refresh),
+                onPressed: _loading ? null : _refreshPreferences,
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (toolReq == null)
+            const Card(
+              child: ListTile(
+                leading: Icon(Icons.verified_user),
+                title: Text('No pending tool approvals'),
+                subtitle: Text('Tier-2 OS, browser, camera, or power requests appear here.'),
+              ),
+            )
+          else
+            Card(
+              color: Theme.of(context).colorScheme.tertiaryContainer,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Tool: ${toolReq['tool']}',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Text('Reason: ${toolReq['reason'] ?? ''}'),
+                    const SizedBox(height: 6),
+                    Text('Args: ${toolReq['args'] ?? '{}'}'),
+                    const SizedBox(height: 12),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        OutlinedButton(
+                          onPressed: _loading ? null : () => _resolveTool(false),
+                          child: const Text('Deny'),
+                        ),
+                        const SizedBox(width: 12),
+                        FilledButton(
+                          onPressed: _loading ? null : () => _resolveTool(true),
+                          child: const Text('Approve'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          const SizedBox(height: 20),
+          Text('Pending Learned Preferences', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          if (_pendingPrefs.isEmpty)
+            const Card(
+              child: ListTile(
+                title: Text('No pending preference suggestions'),
+                subtitle: Text('Repeated behavioral patterns awaiting your confirmation appear here.'),
+              ),
+            )
+          else
+            for (final item in _pendingPrefs)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        (item['preference'] ?? '').toString(),
+                        style: Theme.of(context).textTheme.bodyLarge,
+                      ),
+                      const SizedBox(height: 4),
+                      Text('Observed ${item['occurrences']} times (${item['event_type']})'),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          FilledButton(
+                            onPressed: () => _resolvePreference(item['id'] as int, 'yes'),
+                            child: const Text('Save Preference'),
+                          ),
+                          OutlinedButton(
+                            onPressed: () => _resolvePreference(item['id'] as int, 'later'),
+                            child: const Text('Later'),
+                          ),
+                          TextButton(
+                            onPressed: () => _resolvePreference(item['id'] as int, 'no'),
+                            child: const Text('Reject'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+}

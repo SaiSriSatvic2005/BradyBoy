@@ -1,7 +1,9 @@
+from datetime import datetime
 import json
 from pathlib import Path
+import re
 import shutil
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from core.safety import FORBIDDEN_PATH_TOKENS, redact_secrets
 from memory.database import get_connection
@@ -44,6 +46,27 @@ EXTENSION_CATEGORIES = {
 MAX_READ_BYTES = 512 * 1024  # 512 KB cap for safe text reads
 
 
+_PROTECTED_OS_WRITE_PREFIXES = (
+    "\\windows",
+    "\\program files",
+    "\\program files (x86)",
+    "\\programdata",
+    "\\$recycle.bin",
+    "\\system volume information",
+)
+
+
+def _is_protected_os_write_dir(resolved: Path) -> bool:
+    """Prevent destructive moves/renames inside core Windows OS directories even with all-drives access."""
+    s = str(resolved).lower().rstrip("\\/")
+    # Drop drive prefix (e.g. "c:") so check applies uniformly
+    if len(s) >= 2 and s[1] == ":":
+        s = s[2:]
+    if not s:
+        return True  # Block organizing bare drive roots like C:\ or D:\
+    return any(s == p or s.startswith(p + "\\") for p in _PROTECTED_OS_WRITE_PREFIXES)
+
+
 def _is_forbidden_path(resolved: Path) -> bool:
     lowered = str(resolved).lower()
     for token in FORBIDDEN_PATH_TOKENS:
@@ -66,8 +89,13 @@ def _unique_destination(dest: Path, reserved: set[Path]) -> Path:
 class FileToolkit:
     """Path-jailed file operations with secret redaction, dry-run preview, and undo logs."""
 
-    def __init__(self, allowed_roots: Sequence[Path]):
+    def __init__(
+        self,
+        allowed_roots: Sequence[Path],
+        smart_classifier: Callable[[Path, str], str] | None = None,
+    ):
         self.allowed_roots = tuple(Path(root).resolve() for root in allowed_roots)
+        self.smart_classifier = smart_classifier
         if not self.allowed_roots:
             raise ValueError("At least one allowed root directory must be configured.")
 
@@ -106,12 +134,18 @@ class FileToolkit:
 
         entries = []
         for item in sorted(target.iterdir(), key=lambda p: p.name.lower()):
-            if not self._is_accessible_entry(item.resolve()):
+            try:
+                resolved_item = item.resolve()
+                if not self._is_accessible_entry(resolved_item):
+                    continue
+                is_dir = item.is_dir()
+                size_bytes = item.stat().st_size if item.is_file() else None
+            except OSError:
                 continue
             entries.append({
                 "name": item.name,
-                "type": "dir" if item.is_dir() else "file",
-                "size_bytes": item.stat().st_size if item.is_file() else None,
+                "type": "dir" if is_dir else "file",
+                "size_bytes": size_bytes,
             })
 
         return {"directory": str(target), "entries": entries}
@@ -182,26 +216,35 @@ class FileToolkit:
             if staged_path.exists() and not orig_src.exists():
                 shutil.move(str(staged_path), str(orig_src))
 
-    def execute_organize_directory(self, directory: str) -> dict[str, Any]:
-        """Move loose files into category folders and record a reversible undo manifest."""
-        plan = self.plan_organize_directory(directory)
-        moves = plan["moves"]
+    def _apply_moves_with_undo(
+        self,
+        target_dir: str,
+        moves: list[dict[str, str]],
+        action_type: str,
+    ) -> dict[str, Any]:
+        """Atomically execute planned file moves/renames with two-phase collision staging and SQLite undo."""
         if not moves:
             return {
-                "directory": plan["directory"],
+                "directory": target_dir,
                 "moved_count": 0,
                 "undo_id": None,
-                "message": "No loose files to organize.",
+                "message": "No files to process.",
             }
+        target_resolved = Path(target_dir).resolve()
+        if _is_protected_os_write_dir(target_resolved):
+            raise PermissionError(
+                f"Modifying files inside protected system or drive-root directory '{target_resolved}' is blocked."
+            )
 
-        # Stage any loose file whose path equals a planned destination folder (e.g. a file named 'Other')
         dest_dirs = {Path(move["dst"]).parent for move in moves}
+        dst_paths = {Path(move["dst"]) for move in moves}
         staged_sources: dict[Path, Path] = {}
         applied_moves: list[dict[str, str]] = []
         try:
+            # Stage any source whose path conflicts with a destination folder OR another planned destination filename
             for move in moves:
                 src = Path(move["src"])
-                if src in dest_dirs and src.is_file():
+                if (src in dest_dirs or src in dst_paths) and src.is_file() and src not in staged_sources:
                     staged = _unique_destination(src.with_name(f".brady_stage_{src.name}"), set())
                     shutil.move(str(src), str(staged))
                     staged_sources[src] = staged
@@ -222,23 +265,247 @@ class FileToolkit:
                     INSERT INTO undo_logs (action_type, target_dir, manifest_json)
                     VALUES (?, ?, ?)
                     """,
-                    ("organize_directory", plan["directory"], json.dumps(applied_moves)),
+                    (action_type, target_dir, json.dumps(applied_moves)),
                 )
                 conn.commit()
                 undo_id = cursor.lastrowid
             finally:
                 conn.close()
         except Exception:
-            # Roll back moves on disk if either file move or DB undo logging fails
             self._rollback_staged_and_applied(applied_moves, staged_sources)
             raise
 
         return {
-            "directory": plan["directory"],
+            "directory": target_dir,
             "moved_count": len(applied_moves),
             "undo_id": undo_id,
             "moves": applied_moves,
         }
+
+    def execute_organize_directory(self, directory: str) -> dict[str, Any]:
+        """Move loose files into extension category folders and record a reversible undo manifest."""
+        plan = self.plan_organize_directory(directory)
+        return self._apply_moves_with_undo(plan["directory"], plan["moves"], action_type="organize_directory")
+
+    @staticmethod
+    def _extract_file_preview(item: Path, max_chars: int = 1200) -> str:
+        ext = item.suffix.lower()
+        try:
+            if ext in {".txt", ".md", ".csv", ".json", ".log"}:
+                return item.read_text(encoding="utf-8", errors="ignore")[:max_chars]
+            if ext == ".pdf":
+                from pypdf import PdfReader
+
+                reader = PdfReader(str(item))
+                return "\n".join((p.extract_text() or "") for p in reader.pages[:2])[:max_chars]
+            if ext == ".docx":
+                import docx
+
+                doc = docx.Document(str(item))
+                return "\n".join(p.text for p in doc.paragraphs[:15])[:max_chars]
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _score_category_match(item: Path, preview: str, categories: list[str]) -> str:
+        haystack = f"{item.name} {preview}".lower()
+        ext = item.suffix.lower()
+        keyword_hints: dict[str, tuple[str, ...]] = {
+            "receipt": ("receipt", "invoice", "subtotal", "tax", "total due", "payment", "bill to", "order #"),
+            "invoice": ("invoice", "receipt", "subtotal", "tax", "bill to", "amount due"),
+            "contract": ("contract", "agreement", "nda", "clause", "hereby", "party", "signature", "terms"),
+            "legal": ("contract", "agreement", "nda", "terms", "liability", "witnesseth"),
+            "design": ("screenshot", "figma", "mockup", "wireframe", "logo", "banner", "thumbnail", "render"),
+            "asset": ("screenshot", "sprite", "texture", "icon", "banner", "photo", "clip"),
+            "photo": ("img_", "dsc", "pxl_", "screenshot", "camera"),
+            "finance": ("bank", "statement", "tax", "balance", "ledger", "expense"),
+            "report": ("summary", "quarterly", "metrics", "analysis", "report"),
+        }
+        best_cat = None
+        best_score = 0
+        for cat in categories:
+            cat_l = cat.lower()
+            score = 0
+            for token in re.findall(r"[a-z0-9]+", cat_l):
+                if token in haystack:
+                    score += 3
+                for hint_key, hints in keyword_hints.items():
+                    if hint_key in token:
+                        score += sum(2 for h in hints if h in haystack)
+            if ext in {".png", ".jpg", ".jpeg", ".webp", ".svg", ".psd", ".fig"} and any(
+                w in cat_l for w in ("design", "asset", "image", "photo", "media")
+            ):
+                score += 3
+            if score > best_score:
+                best_score = score
+                best_cat = cat
+        return best_cat or "Other"
+
+    def plan_smart_organize(
+        self,
+        directory: str,
+        categories: list[str],
+        classifier: Callable[[Path, str], str] | None = None,
+    ) -> dict[str, Any]:
+        """Dry-run content-aware folder organizer into custom user categories."""
+        if not isinstance(categories, list) or not (1 <= len(categories) <= 12):
+            raise ValueError("categories must list between 1 and 12 folder names.")
+        clean_cats: list[str] = []
+        for raw in categories:
+            name = re.sub(r'[<>:"/\\|?*]', "", str(raw or "").strip()).strip(". ")
+            if not name or ".." in name or _is_forbidden_path(Path(name)):
+                raise ValueError(f"Unsafe or empty category folder name: '{raw}'.")
+            clean_cats.append(name)
+
+        target = self.resolve_safe_path(directory)
+        if not target.is_dir():
+            raise NotADirectoryError(f"Not a directory: '{target}'.")
+
+        moves: list[dict[str, str]] = []
+        reserved: set[Path] = set()
+        active_classifier = classifier or self.smart_classifier
+        for item in sorted(target.iterdir(), key=lambda p: p.name.lower()):
+            if not item.is_file() or not self._is_accessible_entry(item.resolve()):
+                continue
+            preview = self._extract_file_preview(item)
+            chosen = ""
+            if active_classifier is not None:
+                try:
+                    cand = str(active_classifier(item, preview) or "").strip()
+                    if cand in clean_cats:
+                        chosen = cand
+                except Exception:
+                    chosen = ""
+            if not chosen:
+                chosen = self._score_category_match(item, preview, clean_cats)
+            dest_path = _unique_destination((target / chosen) / item.name, reserved)
+            moves.append({
+                "src": str(item),
+                "dst": str(dest_path),
+                "category": chosen,
+                "reason": "content_preview" if preview else "filename_and_type",
+            })
+
+        return {
+            "directory": str(target),
+            "categories": clean_cats,
+            "total_moves": len(moves),
+            "moves": moves,
+        }
+
+    def execute_smart_organize(
+        self,
+        directory: str,
+        categories: list[str],
+        classifier: Callable[[Path, str], str] | None = None,
+    ) -> dict[str, Any]:
+        """Sort loose files into custom content-based folders with full undo logging."""
+        plan = self.plan_smart_organize(directory, categories=categories, classifier=classifier)
+        return self._apply_moves_with_undo(plan["directory"], plan["moves"], action_type="smart_organize")
+
+    @staticmethod
+    def _capture_timestamp(item: Path) -> datetime:
+        ext = item.suffix.lower()
+        if ext in {".jpg", ".jpeg", ".tiff", ".webp", ".png"}:
+            try:
+                from PIL import Image
+
+                with Image.open(item) as im:
+                    exif = im.getexif()
+                    raw_dt = exif.get(36867) or exif.get(306)
+                    if isinstance(raw_dt, str) and len(raw_dt) >= 10:
+                        return datetime.strptime(raw_dt[:19], "%Y:%m:%d %H:%M:%S")
+            except Exception:
+                pass
+        elif ext in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}:
+            try:
+                import av
+
+                with av.open(str(item)) as container:
+                    raw_ct = str(container.metadata.get("creation_time") or "").strip()
+                    if raw_ct:
+                        clean_ct = raw_ct.replace("Z", "+00:00")
+                        parsed = datetime.fromisoformat(clean_ct)
+                        if parsed.tzinfo is not None:
+                            parsed = parsed.astimezone().replace(tzinfo=None)
+                        return parsed
+            except Exception:
+                pass
+        return datetime.fromtimestamp(item.stat().st_mtime)
+
+    def plan_batch_rename(
+        self,
+        directory: str,
+        label: str = "Asset",
+        start_index: int = 1,
+        extensions: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Preview chronological YYYY-MM-DD_Label_01 batch renaming inside a permitted folder."""
+        if isinstance(start_index, bool) or not isinstance(start_index, int) or start_index < 0:
+            raise ValueError("start_index must be a non-negative integer.")
+        safe_label = re.sub(r"[^A-Za-z0-9_-]+", "_", str(label or "Asset").strip()).strip("_") or "Asset"
+        ext_filter = (
+            {("." + e.strip().lstrip(".").lower()) for e in extensions if str(e).strip()}
+            if extensions
+            else None
+        )
+
+        target = self.resolve_safe_path(directory)
+        if not target.is_dir():
+            raise NotADirectoryError(f"Not a directory: '{target}'.")
+
+        candidates: list[tuple[datetime, str, Path]] = []
+        for item in target.iterdir():
+            if not item.is_file() or not self._is_accessible_entry(item.resolve()):
+                continue
+            if ext_filter is not None and item.suffix.lower() not in ext_filter:
+                continue
+            candidates.append((self._capture_timestamp(item), item.name.lower(), item))
+
+        candidates.sort(key=lambda row: (row[0], row[1]))
+        moves: list[dict[str, str]] = []
+        reserved: set[Path] = set()
+        pad_width = max(2, len(str(start_index + len(candidates))))
+        for idx, (ts, _name, item) in enumerate(candidates, start=start_index):
+            new_stem = f"{ts.strftime('%Y-%m-%d')}_{safe_label}_{idx:0{pad_width}d}"
+            desired = target / f"{new_stem}{item.suffix}"
+            if desired == item:
+                reserved.add(desired)
+                continue
+            # Allow naming into another candidate's old slot cleanly via _apply_moves_with_undo two-phase staging
+            while desired in reserved or (desired.exists() and desired not in {c[2] for c in candidates}):
+                idx_extra = len(reserved) + 1
+                desired = target / f"{new_stem}_{idx_extra}{item.suffix}"
+            reserved.add(desired)
+            moves.append({
+                "src": str(item),
+                "dst": str(desired),
+                "category": "rename",
+            })
+
+        return {
+            "directory": str(target),
+            "label": safe_label,
+            "total_renames": len(moves),
+            "moves": moves,
+        }
+
+    def execute_batch_rename(
+        self,
+        directory: str,
+        label: str = "Asset",
+        start_index: int = 1,
+        extensions: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Execute chronological batch rename safely with full reversible undo log."""
+        plan = self.plan_batch_rename(
+            directory=directory,
+            label=label,
+            start_index=start_index,
+            extensions=extensions,
+        )
+        return self._apply_moves_with_undo(plan["directory"], plan["moves"], action_type="batch_rename")
 
     def undo_file_action(self, undo_id: int | None = None) -> dict[str, Any]:
         """Revert a previous file organization batch back to original paths."""

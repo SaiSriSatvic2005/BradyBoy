@@ -241,25 +241,61 @@ class BrowserToolkit:
         if isinstance(max_results, bool) or not isinstance(max_results, int) or max_results <= 0:
             raise ValueError("max_results must be a positive integer.")
 
+        clean_query = query.strip()
         _, html = self._safe_get(
             "https://html.duckduckgo.com/html/",
-            params={"q": query.strip()},
+            params={"q": clean_query},
         )
         parser = _DuckDuckGoLinkParser()
         parser.feed(html)
         parser.close()
 
-        results = parser.results[:max_results]
+        results = [
+            {"title": r["title"], "url": r["url"]}
+            for r in parser.results[:max_results]
+        ]
+        source = "duckduckgo"
+
+        # If DuckDuckGo returns no results or serves a non-200 bot challenge (e.g. HTTP 202),
+        # cleanly query the official public Wikipedia JSON search API instead of bypassing anti-bot gates.
+        if not results:
+            try:
+                import json as _json
+                from urllib.parse import quote as _quote
+
+                _, wiki_raw = self._safe_get(
+                    "https://en.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": clean_query,
+                        "srlimit": min(max_results, 10),
+                        "format": "json",
+                        "utf8": "1",
+                    },
+                )
+                wiki_data = _json.loads(wiki_raw)
+                hits = (wiki_data.get("query") or {}).get("search") or []
+                for hit in hits[:max_results]:
+                    title = str(hit.get("title") or "").strip()
+                    if not title:
+                        continue
+                    url = f"https://en.wikipedia.org/wiki/{_quote(title.replace(' ', '_'))}"
+                    snippet = re.sub(r"<[^>]+>", "", str(hit.get("snippet") or "")).strip()
+                    entry: dict[str, str] = {"title": title, "url": url}
+                    if snippet:
+                        entry["snippet"] = snippet
+                    results.append(entry)
+                if results:
+                    source = "wikipedia_api"
+            except Exception:
+                pass
+
         return {
-            "query": query.strip(),
+            "query": clean_query,
+            "source": source,
             "count": len(results),
-            "results": [
-                {
-                    "title": r["title"],
-                    "url": r["url"],
-                }
-                for r in results
-            ],
+            "results": results,
         }
 
     def fetch_webpage(self, url: str, max_chars: int = 6000) -> dict[str, Any]:

@@ -1,9 +1,15 @@
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
-# Locate the Brady project root
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# Locate the writable Brady root (per-user %LOCALAPPDATA%\BradyAI when packaged, repo root in dev)
+if getattr(sys, "frozen", False):
+    PROJECT_ROOT = Path(
+        os.getenv("BRADY_DATA_DIR") or (Path(os.getenv("LOCALAPPDATA") or Path.home()) / "BradyAI")
+    ).resolve()
+else:
+    PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 # Central database location (default for real Brady)
 DB_PATH = PROJECT_ROOT / "database" / "brady_memory.db"

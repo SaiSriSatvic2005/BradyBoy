@@ -19,9 +19,11 @@ class WebSocketHub:
     def remove(self, ws: WebSocket) -> None:
         self._connections.discard(ws)
 
-    async def broadcast(self, payload: dict[str, Any]) -> None:
+    async def broadcast(self, payload: dict[str, Any], exclude: WebSocket | None = None) -> None:
         stale: list[WebSocket] = []
         for ws in list(self._connections):
+            if exclude is not None and ws is exclude:
+                continue
             try:
                 await ws.send_json(payload)
             except Exception:
@@ -43,11 +45,14 @@ class BackgroundJobManager:
         self._tasks: set[asyncio.Task] = set()
 
     def enqueue(self, prompt: str) -> dict[str, Any]:
-        job_id = BackgroundJobRepository.create_job(prompt)
-        task = asyncio.create_task(self._execute_job(job_id, prompt))
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Job prompt cannot be empty.")
+        clean_prompt = prompt.strip()
+        job_id = BackgroundJobRepository.create_job(clean_prompt)
+        task = asyncio.create_task(self._execute_job(job_id, clean_prompt))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        return {"job_id": job_id, "status": "queued", "prompt": prompt.strip()}
+        return {"id": job_id, "job_id": job_id, "status": "queued", "prompt": clean_prompt}
 
     def _run_sync_job(self, prompt: str) -> str:
         worker_brain = self.brain_factory()
@@ -72,6 +77,11 @@ class BackgroundJobManager:
                 "job_id": job_id,
                 "status": "completed",
                 "result": safe_reply,
+                "job": {
+                    "id": job_id,
+                    "status": "completed",
+                    "result_text": safe_reply,
+                },
             })
         except Exception as error:
             safe_err = redact_secrets(str(error))
@@ -81,6 +91,11 @@ class BackgroundJobManager:
                 "job_id": job_id,
                 "status": "failed",
                 "error": safe_err,
+                "job": {
+                    "id": job_id,
+                    "status": "failed",
+                    "error_text": safe_err,
+                },
             })
 
     async def wait_all(self) -> None:

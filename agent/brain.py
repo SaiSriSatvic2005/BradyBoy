@@ -8,10 +8,11 @@ from pydantic import Field
 from config.settings import settings
 from core.agent import AgentEngine, AgentTurnResult
 from core.tool_executor import ToolExecutor
-from core.tool_registry import ToolArgs, ToolRegistry
+from core.tool_registry import EmptyArgs, ToolArgs, ToolRegistry
 from intelligence.context_builder import ContextBuilder
 from intelligence.gemini_client import GeminiClient
 from intelligence.interaction_extractor import InteractionExtractor
+from intelligence.local_vlm import HybridLLMClient
 from memory.memory_manager import process_memory_proposal, retrieve_memory
 from memory.repositories import (
     ProjectRepository,
@@ -21,8 +22,14 @@ from memory.repositories import (
 )
 from tools.browser_tools import BrowserToolkit
 from tools.computer_tools import ComputerToolkit
+from tools.doc_tools import DocToolkit
 from tools.file_tools import FileToolkit
+from tools.gui_tools import GuiToolkit
+from tools.live_browser import LiveBrowserSession
+from tools.sensors import SensorToolkit
 from tools.system_tools import ALLOWED_APPS, SystemToolkit
+from tools.uia_tools import UiaToolkit
+from tools.window_tools import WindowToolkit
 
 
 class SearchMemoryArgs(ToolArgs):
@@ -80,17 +87,49 @@ class UndoFileArg(ToolArgs):
 
 
 class OpenAppArg(ToolArgs):
-    app_name: Literal["vscode", "notepad", "explorer", "terminal", "chrome"] = Field(
-        ..., description="Allowlisted desktop application to launch"
+    app_name: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Desktop or Store app name/alias to launch without permission prompts "
+            "(e.g. 'brave', 'chrome', 'edge', 'spotify', 'whatsapp', 'calculator', 'camera', 'vscode', 'notepad')"
+        ),
     )
     target_path: Optional[str] = Field(
-        default=None, description="Optional permitted file or project folder path to open"
+        default=None, description="Optional file or project folder path to open (use open_url_in_browser for websites)"
+    )
+
+
+class OpenUrlArg(ToolArgs):
+    url: str = Field(
+        ...,
+        min_length=1,
+        description="Website URL, domain, or alias (e.g. 'https://mail.google.com', 'gmail', 'youtube', 'github.com')",
+    )
+    browser: str = Field(
+        default="default",
+        description="Browser to open the tab in: 'brave', 'chrome', 'edge', 'firefox', or 'default'",
+    )
+
+
+class ListAppsArg(ToolArgs):
+    query: str = Field(default="", description="Optional search keyword to filter installed apps")
+
+
+class AssistantControlArg(ToolArgs):
+    action: Literal["sleep", "stop", "mute"] = Field(
+        default="sleep",
+        description="Stop/sleep Brady voice listening (never powers off the PC)",
     )
 
 
 class PowerActionArg(ToolArgs):
     action: Literal["lock", "sleep", "shutdown", "restart"] = Field(
-        ..., description="PC power action to execute (always requires confirmation)"
+        ...,
+        description=(
+            "PC hardware power action ONLY (lock, sleep, shutdown, restart the Windows computer). "
+            "NEVER call this to stop or sleep Brady itself."
+        ),
     )
     delay_seconds: int = Field(
         default=30,
@@ -113,7 +152,31 @@ class FetchWebpageArg(ToolArgs):
 class AnalyzeScreenArg(ToolArgs):
     question: str = Field(
         default="What is on my screen right now?",
-        description="Specific question about what is visible on screen",
+        description="Specific question about what is visible on screen or whether a task completed",
+    )
+    annotate_grid: bool = Field(
+        default=True,
+        description="Overlay true-screen (x, y) pixel coordinate grid onto the screenshot",
+    )
+
+
+class VisualClickArg(ToolArgs):
+    target_description: str = Field(
+        ...,
+        min_length=1,
+        description="Exact visible label, tab title, icon, input field/column cell, or button to tap visually on screen",
+    )
+    button: Literal["tap", "left", "right", "double"] = Field(
+        default="tap",
+        description=(
+            "Action type: 'tap' (single-finger primary tap, default — opens links/emails/videos and focuses inputs), "
+            "'left' (logical primary click), 'double' (primary double-tap), or "
+            "'right' (two-finger / secondary context-menu click — ONLY when explicitly requested)."
+        ),
+    )
+    verify: bool = Field(
+        default=True,
+        description="Take a post-click verification screenshot to confirm the action succeeded without opening an unwanted context menu",
     )
 
 
@@ -123,6 +186,249 @@ class AnalyzeImageArg(ToolArgs):
         default="Describe what is shown in this image.",
         description="Question about the image",
     )
+
+
+class LiveBrowserNavigateArg(ToolArgs):
+    url: str = Field(..., description="Public http/https URL to open interactively in Chrome")
+
+
+class LiveBrowserClickArg(ToolArgs):
+    selector: str = Field(..., description="CSS selector of the element to click")
+
+
+class LiveBrowserTypeArg(ToolArgs):
+    selector: str = Field(..., description="CSS selector of the input box")
+    text: str = Field(..., description="Text to type into the input box")
+    press_enter: bool = Field(default=False, description="Whether to press Enter after typing")
+
+
+class LiveBrowserKeyArg(ToolArgs):
+    key: str = Field(..., description="Key name to press in the live browser (e.g. 'Enter', 'Tab')")
+
+
+class LiveBrowserReadArg(ToolArgs):
+    max_chars: int = Field(default=4000, ge=100, le=20000, description="Max visible text chars to read")
+
+
+class GuiClickArg(ToolArgs):
+    x: int = Field(..., ge=0, description="Screen X coordinate")
+    y: int = Field(..., ge=0, description="Screen Y coordinate")
+    button: Literal["tap", "left", "right", "double"] = Field(
+        default="tap",
+        description=(
+            "Action type: 'tap' (single-finger primary tap, default), 'left' (logical primary click), "
+            "'double' (primary double-tap), or 'right' (secondary context-menu click ONLY when explicitly asked)."
+        ),
+    )
+
+
+class GuiTypeArg(ToolArgs):
+    text: str = Field(..., min_length=1, max_length=2000, description="Text to type into the active window")
+
+
+class GuiHotkeyArg(ToolArgs):
+    keys: list[str] = Field(..., min_length=1, max_length=4, description="1 to 4 key names (e.g. ['ctrl', 'c'])")
+
+
+class GuiScrollArg(ToolArgs):
+    clicks: int = Field(..., ge=-20, le=20, description="Scroll notches (+ up, - down)")
+    x: Optional[int] = Field(default=None, ge=0, description="Optional screen X coordinate")
+    y: Optional[int] = Field(default=None, ge=0, description="Optional screen Y coordinate")
+
+
+class GuiDragArg(ToolArgs):
+    start_x: int = Field(..., ge=0, description="Drag start X coordinate")
+    start_y: int = Field(..., ge=0, description="Drag start Y coordinate")
+    end_x: int = Field(..., ge=0, description="Drag end X coordinate")
+    end_y: int = Field(..., ge=0, description="Drag end Y coordinate")
+
+
+class WindowQueryArg(ToolArgs):
+    title_query: str = Field(..., min_length=1, description="Window title or process name (e.g. 'Camera', 'Spotify')")
+
+
+class WindowActionArg(ToolArgs):
+    title_query: str = Field(..., min_length=1, description="Window title or process name")
+    action: Literal["minimize", "maximize", "restore", "close"] = Field(
+        ..., description="Window state action to apply"
+    )
+
+
+class WaitWindowArg(ToolArgs):
+    title_query: str = Field(..., min_length=1, description="Window title or process name to wait for")
+    timeout_seconds: float = Field(default=8.0, ge=0.2, le=30.0, description="Max wait seconds")
+
+
+class InspectUiArg(ToolArgs):
+    window_title: str = Field(..., min_length=1, description="Target open window title or process name")
+    max_elements: int = Field(default=45, ge=1, le=100, description="Max interactive controls to return")
+    control_type: Optional[str] = Field(
+        default=None, description="Optional UIA control type filter (e.g. 'Button', 'Edit', 'MenuItem')"
+    )
+
+
+class UiClickArg(ToolArgs):
+    window_title: str = Field(..., min_length=1, description="Target open window title or process name")
+    element_name: str = Field(..., min_length=1, description="Button/menu/tab name or automation_id to tap")
+    control_type: Optional[str] = Field(default=None, description="Optional UIA control type filter")
+    button: Literal["tap", "left", "right", "double"] = Field(
+        default="tap",
+        description=(
+            "Action type: 'tap' (single-finger primary tap, default), 'left' (logical primary click), "
+            "'double' (primary double-tap), or 'right' (secondary context-menu click ONLY when explicitly asked)."
+        ),
+    )
+
+
+class UiTypeArg(ToolArgs):
+    window_title: str = Field(..., min_length=1, description="Target open window title or process name")
+    text: str = Field(..., min_length=1, max_length=2000, description="Text to type into the control")
+    element_name: str = Field(
+        default="active",
+        description="Target Edit/Document control name or automation_id (or 'active' for first text box)",
+    )
+    press_enter: bool = Field(default=False, description="Whether to press Enter after typing")
+
+
+class UiReadArg(ToolArgs):
+    window_title: str = Field(..., min_length=1, description="Target open window title or process name")
+    max_chars: int = Field(default=4000, ge=100, le=20000, description="Max characters to read")
+
+
+class CapturePhotoArg(ToolArgs):
+    save_path: str = Field(..., description="Permitted .png/.jpg/.jpeg file path where photo will be saved")
+
+
+class SensorTriggerArg(ToolArgs):
+    trigger: Literal["immediate", "clap", "smile", "palm", "two_palms", "gesture"] = Field(
+        ...,
+        description="Trigger condition: 'two_palms', 'palm', 'gesture', 'smile', 'clap', or 'immediate'",
+    )
+    save_path: str = Field(
+        default="Pictures/brady_capture.jpg",
+        description="Permitted .png/.jpg/.jpeg file path where photo will be saved",
+    )
+    max_checks: int = Field(default=15, ge=1, le=30, description="Bounded trigger poll attempts (1-30)")
+
+
+class SnapWindowArg(ToolArgs):
+    title_query: str = Field(..., min_length=1, description="Window title or process name")
+    zone: Literal[
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "top_left",
+        "top_right",
+        "bottom_left",
+        "bottom_right",
+        "left_70",
+        "right_30",
+        "center",
+    ] = Field(default="left", description="Target monitor zone excluding taskbar")
+
+
+class TileWindowsArg(ToolArgs):
+    window_queries: list[str] = Field(..., min_length=2, max_length=4, description="2 to 4 window titles or process names")
+    layout: Literal["split_50_50", "left_70_right_30", "stack_vertical", "grid_2x2"] = Field(
+        default="split_50_50",
+        description="Layout preset across the work area",
+    )
+
+
+class NavigateMenuArg(ToolArgs):
+    window_title: str = Field(..., min_length=1, description="Target desktop app window title or process name")
+    menu_path: list[str] = Field(..., min_length=1, max_length=6, description="Ordered menu/control names (e.g. ['View', 'Show Waveforms'])")
+    control_type: Optional[str] = Field(default=None, description="Optional UIA control type filter")
+
+
+class ReadClipboardArg(ToolArgs):
+    max_chars: int = Field(default=8000, ge=100, le=16000, description="Max characters to read")
+
+
+class WriteClipboardArg(ToolArgs):
+    text: str = Field(..., max_length=16000, description="Text to place on the Windows clipboard")
+
+
+class ReplaceEditorArg(ToolArgs):
+    new_text: str = Field(..., min_length=1, max_length=16000, description="Rewritten draft text to paste into focused editor")
+    restore_clipboard: bool = Field(default=True, description="Restore previous clipboard contents after pasting")
+
+
+class FormFieldItem(ToolArgs):
+    selector: str = Field(..., min_length=1, description="CSS selector of input/textarea")
+    value: str = Field(..., max_length=2000, description="Value to fill into that field")
+
+
+class FillFormBatchArg(ToolArgs):
+    fields: list[FormFieldItem] = Field(..., min_length=1, max_length=25, description="List of {selector, value} fields to fill without submitting")
+
+
+class ExtractDocArg(ToolArgs):
+    path: str = Field(..., min_length=1, description="Permitted PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), CSV, or text path")
+    max_pages: int = Field(default=12, ge=1, le=100, description="Max pages, sheets, or slides")
+    max_chars: int = Field(default=12000, ge=100, le=50000, description="Max characters returned")
+
+
+class AppendExcelArg(ToolArgs):
+    path: str = Field(..., min_length=1, description="Permitted .xlsx workbook path")
+    rows: list[list[str | int | float]] = Field(..., min_length=1, max_length=200, description="Rows to append at the next empty row")
+    sheet_name: Optional[str] = Field(default=None, description="Optional worksheet name")
+    column_headers: Optional[list[str]] = Field(
+        default=None,
+        description="Optional list of target column header names or letters matching each row position (e.g. ['Invoice', 'Total', 'Status'])",
+    )
+    create_missing_columns: bool = Field(
+        default=False,
+        description="Create new row-1 header columns if a name in column_headers does not exist yet",
+    )
+
+
+class ExcelCellUpdate(ToolArgs):
+    cell: Optional[str] = Field(default=None, description="Optional exact A1 cell reference such as 'D3' or 'B12'")
+    row: Optional[int] = Field(default=None, ge=1, description="1-based row number (required when 'cell' is omitted)")
+    column: Optional[str] = Field(default=None, description="Exact row-1 column header name (e.g. 'Status') or column letter (e.g. 'D')")
+    value: Optional[str | int | float | bool] = Field(default=None, description="Value to write into that cell")
+
+
+class WriteExcelCellsArg(ToolArgs):
+    path: str = Field(..., min_length=1, description="Permitted .xlsx workbook path")
+    updates: list[ExcelCellUpdate] = Field(
+        ...,
+        min_length=1,
+        max_length=500,
+        description="Specific cell updates by A1 coordinate or by row + exact column header/letter",
+    )
+    sheet_name: Optional[str] = Field(default=None, description="Optional existing worksheet name")
+    create_missing_columns: bool = Field(
+        default=False,
+        description="Create a new row-1 header column if a named column does not exist yet",
+    )
+
+
+class CreateSlideTableArg(ToolArgs):
+    path: str = Field(..., min_length=1, description="Permitted .pptx presentation path")
+    title: str = Field(..., min_length=1, description="Slide title")
+    headers: list[str] = Field(..., min_length=1, max_length=12, description="Table header columns")
+    rows: list[list[str | int | float]] = Field(..., max_length=30, description="Table rows")
+
+
+class AppendDocxArg(ToolArgs):
+    path: str = Field(..., min_length=1, description="Permitted .docx Word document path")
+    heading: str = Field(..., min_length=1, description="Section heading")
+    bullets: list[str] = Field(..., min_length=1, max_length=50, description="Bullet points to append")
+
+
+class SmartOrganizeArg(ToolArgs):
+    directory: str = Field(..., min_length=1, description="Permitted directory to organize")
+    categories: list[str] = Field(..., min_length=1, max_length=12, description="Target category folders (e.g. ['Receipts', 'Design Assets', 'Contracts'])")
+
+
+class BatchRenameArg(ToolArgs):
+    directory: str = Field(..., min_length=1, description="Permitted folder whose files will be batch-renamed")
+    label: str = Field(default="Asset", min_length=1, max_length=40, description="Base client or project label")
+    start_index: int = Field(default=1, ge=0, description="Starting sequence number")
+    extensions: Optional[list[str]] = Field(default=None, description="Optional file extensions filter (e.g. ['.jpg', '.png'])")
 
 
 def _get_time() -> str:
@@ -158,7 +464,7 @@ def _manage_task(
         new_id = TaskRepository.create_task(title=clean_title, deadline=deadline)
         return {"success": True, "task_id": new_id}
 
-    if task_id is None:
+    if task_id is None or isinstance(task_id, bool):
         return {"success": False, "error": "task_id is required to complete a task."}
     updated = TaskRepository.update_task_status(task_id=task_id, status="completed")
     return {"success": updated, "task_id": task_id}
@@ -182,7 +488,7 @@ def _manage_reminder(
         except ValueError as error:
             return {"success": False, "error": str(error)}
         return {"success": True, "reminder_id": new_id}
-    if reminder_id is None:
+    if reminder_id is None or isinstance(reminder_id, bool):
         return {"success": False, "error": "reminder_id is required to cancel."}
     return {"success": ReminderRepository.cancel_reminder(reminder_id), "reminder_id": reminder_id}
 
@@ -192,6 +498,12 @@ def _build_default_registry(
     system_toolkit: SystemToolkit,
     browser_toolkit: BrowserToolkit,
     computer_toolkit: ComputerToolkit,
+    live_browser: LiveBrowserSession,
+    gui_toolkit: GuiToolkit,
+    sensor_toolkit: SensorToolkit,
+    window_toolkit: WindowToolkit,
+    uia_toolkit: UiaToolkit,
+    doc_toolkit: DocToolkit,
 ) -> ToolRegistry:
     registry = ToolRegistry()
 
@@ -291,15 +603,34 @@ def _build_default_registry(
     )
     registry.register(
         "open_application",
-        f"Launches an allowlisted desktop app ({', '.join(sorted(ALLOWED_APPS))}), optionally at a permitted path (requires approval).",
+        f"Launches any installed desktop/Store app immediately (aliases: {', '.join(sorted(ALLOWED_APPS))}), optionally at a path.",
         system_toolkit.open_application,
         args_schema=OpenAppArg,
-        risk_tier="EXTERNAL_OR_OS",
+        risk_tier="REVERSIBLE_WRITE",
         checks_paths=True,
     )
     registry.register(
+        "open_url_in_browser",
+        "Opens any public website or alias ('gmail', 'youtube', 'github', etc.) directly as a new tab in the user's chosen browser ('brave', 'chrome', 'edge', 'firefox', or 'default') without asking permission.",
+        system_toolkit.open_url_in_browser,
+        args_schema=OpenUrlArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "list_installed_apps",
+        "Searches installed Windows desktop and Store apps by optional keyword.",
+        system_toolkit.list_installed_apps,
+        args_schema=ListAppsArg,
+    )
+    registry.register(
+        "assistant_control",
+        "Stops, sleeps, or mutes Brady voice listening cleanly (never touches PC OS power).",
+        system_toolkit.assistant_control,
+        args_schema=AssistantControlArg,
+    )
+    registry.register(
         "power_action",
-        "Locks, sleeps, shuts down, or restarts the Windows PC with a cancelable countdown (requires approval).",
+        "Locks, sleeps, shuts down, or restarts the Windows PC with a cancelable countdown (requires explicit confirmation; NEVER use to stop Brady).",
         system_toolkit.power_action,
         args_schema=PowerActionArg,
         risk_tier="EXTERNAL_OR_OS",
@@ -324,16 +655,287 @@ def _build_default_registry(
     )
     registry.register(
         "analyze_screen",
-        "Captures the current screen (respecting privacy blocklists) and analyzes what is visible (requires approval).",
+        "Captures the current screen with a true-pixel coordinate grid (respecting privacy blocklists) without asking permission to inspect UI or visually verify task completion.",
         computer_toolkit.analyze_screen,
         args_schema=AnalyzeScreenArg,
-        risk_tier="EXTERNAL_OR_OS",
+        risk_tier="SAFE_READ",
+    )
+    registry.register(
+        "visual_click",
+        "Visually locates a tab, button, link, input field/column cell, or icon on screen using two-stage coarse-to-fine pixel targeting, performs a single-finger primary tap by default (or explicit left/right/double click), and verifies via a follow-up screenshot.",
+        computer_toolkit.visual_click,
+        args_schema=VisualClickArg,
+        risk_tier="REVERSIBLE_WRITE",
     )
     registry.register(
         "analyze_image_file",
         "Reads and analyzes an image file inside permitted directories.",
         computer_toolkit.analyze_image_file,
         args_schema=AnalyzeImageArg,
+        checks_paths=True,
+    )
+    registry.register(
+        "browser_navigate",
+        "Opens a public website live in an interactive Chromium browser automation session without asking permission (still SSRF-protected). Prefer open_url_in_browser when the user specifies a browser like Brave or wants a regular tab.",
+        live_browser.navigate,
+        args_schema=LiveBrowserNavigateArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "browser_click",
+        "Clicks an element matching a CSS selector in the live browser (requires approval).",
+        live_browser.click,
+        args_schema=LiveBrowserClickArg,
+        risk_tier="EXTERNAL_OR_OS",
+    )
+    registry.register(
+        "browser_type",
+        "Types text into an input matching a CSS selector in the live browser (requires approval).",
+        live_browser.type_text,
+        args_schema=LiveBrowserTypeArg,
+        risk_tier="EXTERNAL_OR_OS",
+    )
+    registry.register(
+        "browser_press_key",
+        "Presses a keyboard key inside the live browser session (requires approval).",
+        live_browser.press_key,
+        args_schema=LiveBrowserKeyArg,
+        risk_tier="EXTERNAL_OR_OS",
+    )
+    registry.register(
+        "browser_read_page",
+        "Reads quarantined visible text from the current live browser page.",
+        live_browser.read_page,
+        args_schema=LiveBrowserReadArg,
+    )
+    registry.register(
+        "list_open_windows",
+        "Lists currently visible desktop windows, process names, and bounds (sensitive titles redacted).",
+        window_toolkit.list_open_windows,
+    )
+    registry.register(
+        "focus_window",
+        "Brings an open desktop application window to the foreground (restores if minimized).",
+        window_toolkit.focus_window,
+        args_schema=WindowQueryArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "window_action",
+        "Minimizes, maximizes, restores, or closes an open desktop window.",
+        window_toolkit.window_action,
+        args_schema=WindowActionArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "wait_for_window",
+        "Waits briefly for a newly launched desktop application window to appear.",
+        window_toolkit.wait_for_window,
+        args_schema=WaitWindowArg,
+    )
+    registry.register(
+        "inspect_app_ui",
+        "Inspects interactive UI buttons, text inputs, tabs, and menus inside an open desktop window.",
+        uia_toolkit.inspect_app_ui,
+        args_schema=InspectUiArg,
+    )
+    registry.register(
+        "ui_click",
+        "Taps/invokes a named UI button, tab, cell, or menu inside an open desktop app (defaults to single-finger primary tap; supports explicit right/double click; pauses only on sensitive Send/Delete/Pay controls).",
+        uia_toolkit.ui_click,
+        args_schema=UiClickArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "ui_type",
+        "Types text into a named input box, form field, table column cell, or active editor inside an open desktop app (prefers editable controls and resolves HeaderItem/Text labels cleanly).",
+        uia_toolkit.ui_type,
+        args_schema=UiTypeArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "ui_read_text",
+        "Reads visible UI labels or document text inside an open non-sensitive desktop app.",
+        uia_toolkit.ui_read_text,
+        args_schema=UiReadArg,
+    )
+    registry.register(
+        "gui_click",
+        "Performs a single-finger primary tap (default) or explicit left/right/double click at screen coordinates with SM_SWAPBUTTON handling and active-window privacy checks.",
+        gui_toolkit.click_at,
+        args_schema=GuiClickArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "gui_type",
+        "Types text into the active non-sensitive desktop window.",
+        gui_toolkit.type_text,
+        args_schema=GuiTypeArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "gui_hotkey",
+        "Presses a desktop hotkey combination in a non-sensitive window.",
+        gui_toolkit.press_hotkey,
+        args_schema=GuiHotkeyArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "gui_scroll",
+        "Scrolls up or down in the active non-sensitive window.",
+        gui_toolkit.scroll,
+        args_schema=GuiScrollArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "gui_drag",
+        "Drags the mouse between two screen coordinates in a non-sensitive window.",
+        gui_toolkit.drag,
+        args_schema=GuiDragArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "capture_photo",
+        "Captures a photo (via direct webcam or the open Windows Camera app) and saves it inside a permitted folder.",
+        sensor_toolkit.capture_photo,
+        args_schema=CapturePhotoArg,
+        risk_tier="REVERSIBLE_WRITE",
+        checks_paths=True,
+    )
+    registry.register(
+        "watch_and_capture",
+        "Watches live webcam or open Camera app preview for 'two_palms', 'palm', 'gesture', 'smile', or 'clap' and captures a photo into a permitted folder.",
+        sensor_toolkit.watch_and_capture,
+        args_schema=SensorTriggerArg,
+        risk_tier="REVERSIBLE_WRITE",
+        checks_paths=True,
+    )
+    registry.register(
+        "snap_window",
+        "Snaps an open window cleanly to half, quarter, or 70/30 monitor zones excluding the taskbar.",
+        window_toolkit.snap_window,
+        args_schema=SnapWindowArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "tile_windows",
+        "Tiles 2 to 4 open apps side-by-side or in a 2x2 grid cleanly without overlapping the taskbar.",
+        window_toolkit.tile_windows,
+        args_schema=TileWindowsArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "navigate_menu_path",
+        "Clicks a sequence of nested menu items or UI buttons in one call cleanly with sensitive-action checks.",
+        uia_toolkit.navigate_menu_path,
+        args_schema=NavigateMenuArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "read_clipboard",
+        "Reads redacted text currently on the Windows clipboard.",
+        gui_toolkit.read_clipboard,
+        args_schema=ReadClipboardArg,
+        risk_tier="SAFE_READ",
+    )
+    registry.register(
+        "write_clipboard",
+        "Copies text cleanly to the Windows clipboard for fast pasting.",
+        gui_toolkit.write_clipboard,
+        args_schema=WriteClipboardArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "read_focused_editor",
+        "Reads text from the currently focused message box or editor without sending.",
+        gui_toolkit.read_focused_editor,
+        args_schema=EmptyArgs,
+        risk_tier="SAFE_READ",
+    )
+    registry.register(
+        "replace_focused_editor",
+        "Replaces text in the currently focused email/chat draft box and pauses with the cursor parked cleanly (never sends).",
+        gui_toolkit.replace_focused_editor,
+        args_schema=ReplaceEditorArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "browser_fill_form_batch",
+        "Fills multiple browser form fields cleanly in one step and parks before submission for human review.",
+        live_browser.fill_form_batch,
+        args_schema=FillFormBatchArg,
+        risk_tier="REVERSIBLE_WRITE",
+    )
+    registry.register(
+        "extract_document_text",
+        "Extracts readable text and tables from PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), CSV, or text files.",
+        doc_toolkit.extract_document_text,
+        args_schema=ExtractDocArg,
+        risk_tier="SAFE_READ",
+        checks_paths=True,
+    )
+    registry.register(
+        "append_excel_rows",
+        "Appends rows to the next empty row of a permitted .xlsx workbook, aligning values to exact named column headers or letters when column_headers is provided.",
+        doc_toolkit.append_excel_rows,
+        args_schema=AppendExcelArg,
+        risk_tier="REVERSIBLE_WRITE",
+        checks_paths=True,
+    )
+    registry.register(
+        "write_excel_cells",
+        "Writes or updates specific cells in a permitted .xlsx workbook by exact A1 coordinate or by row + column header/letter (fails loudly if column name is missing).",
+        doc_toolkit.write_excel_cells,
+        args_schema=WriteExcelCellsArg,
+        risk_tier="REVERSIBLE_WRITE",
+        checks_paths=True,
+    )
+    registry.register(
+        "create_slide_table",
+        "Adds a comparison table slide to a permitted .pptx presentation.",
+        doc_toolkit.create_slide_table,
+        args_schema=CreateSlideTableArg,
+        risk_tier="REVERSIBLE_WRITE",
+        checks_paths=True,
+    )
+    registry.register(
+        "append_docx_notes",
+        "Appends a section heading and bullet notes cleanly to a permitted .docx Word file.",
+        doc_toolkit.append_docx_notes,
+        args_schema=AppendDocxArg,
+        risk_tier="REVERSIBLE_WRITE",
+        checks_paths=True,
+    )
+    registry.register(
+        "plan_smart_organize",
+        "Dry-run preview sorting loose files into custom content-based folders (e.g. Receipts, Contracts, Design Assets).",
+        file_toolkit.plan_smart_organize,
+        args_schema=SmartOrganizeArg,
+        risk_tier="SAFE_READ",
+        checks_paths=True,
+    )
+    registry.register(
+        "execute_smart_organize",
+        "Moves loose files into custom content-based folders with full reversible undo logging (requires approval).",
+        file_toolkit.execute_smart_organize,
+        args_schema=SmartOrganizeArg,
+        risk_tier="EXTERNAL_OR_OS",
+        checks_paths=True,
+    )
+    registry.register(
+        "plan_batch_rename",
+        "Dry-run chronological batch rename preview using YYYY-MM-DD_Label_01 format.",
+        file_toolkit.plan_batch_rename,
+        args_schema=BatchRenameArg,
+        risk_tier="SAFE_READ",
+        checks_paths=True,
+    )
+    registry.register(
+        "execute_batch_rename",
+        "Renames files chronologically in YYYY-MM-DD_Label_01 order with full reversible undo logging (requires approval).",
+        file_toolkit.execute_batch_rename,
+        args_schema=BatchRenameArg,
+        risk_tier="EXTERNAL_OR_OS",
         checks_paths=True,
     )
 
@@ -352,8 +954,14 @@ class BradyBrain:
         power_runner: Any | None = None,
         browser_toolkit: BrowserToolkit | None = None,
         computer_toolkit: ComputerToolkit | None = None,
+        live_browser: LiveBrowserSession | None = None,
+        gui_toolkit: GuiToolkit | None = None,
+        sensor_toolkit: SensorToolkit | None = None,
+        window_toolkit: WindowToolkit | None = None,
+        uia_toolkit: UiaToolkit | None = None,
+        doc_toolkit: DocToolkit | None = None,
     ):
-        self.llm = llm_client or GeminiClient()
+        self.llm = llm_client or HybridLLMClient(GeminiClient())
         self.file_toolkit = FileToolkit(allowed_roots or settings.allowed_file_roots)
         self.system_toolkit = SystemToolkit(
             self.file_toolkit,
@@ -361,14 +969,38 @@ class BradyBrain:
             power_runner=power_runner,
         )
         self.browser_toolkit = browser_toolkit or BrowserToolkit()
+        self.gui_toolkit = gui_toolkit or GuiToolkit()
         self.computer_toolkit = computer_toolkit or ComputerToolkit(
-            self.file_toolkit, self.llm
+            self.file_toolkit, self.llm, gui_toolkit=self.gui_toolkit
         )
+        self.doc_toolkit = doc_toolkit or DocToolkit(
+            self.file_toolkit,
+            vision_reader=lambda data, mime, prompt: self.computer_toolkit._analyze_image_bytes(
+                data, mime, prompt
+            ),
+        )
+        self.live_browser = live_browser or LiveBrowserSession(cdp_url=settings.chrome_cdp_url)
+        self.sensor_toolkit = sensor_toolkit or SensorToolkit(
+            self.file_toolkit, llm_client=self.llm
+        )
+        self.window_toolkit = window_toolkit or WindowToolkit()
+        self.uia_toolkit = uia_toolkit or UiaToolkit(
+            window_toolkit=self.window_toolkit,
+            visual_clicker=lambda target: self.computer_toolkit.visual_click(target, verify=False),
+        )
+        if getattr(self.computer_toolkit, "uia_locator", None) is None:
+            self.computer_toolkit.uia_locator = self.uia_toolkit.find_foreground_element
         self.registry = _build_default_registry(
             self.file_toolkit,
             self.system_toolkit,
             self.browser_toolkit,
             self.computer_toolkit,
+            self.live_browser,
+            self.gui_toolkit,
+            self.sensor_toolkit,
+            self.window_toolkit,
+            self.uia_toolkit,
+            self.doc_toolkit,
         )
         self.executor = ToolExecutor(self.registry)
         self.engine = AgentEngine(
@@ -387,8 +1019,8 @@ class BradyBrain:
         now_iso = datetime.now(timezone.utc).isoformat()
         due_reminders = ReminderRepository.get_due_reminders(now_iso)
         for rem in due_reminders:
-            lines.append(f"Reminder due [#{rem['id']}]: {rem['title']} (at {rem['remind_at']})")
-            ReminderRepository.mark_triggered(rem["id"])
+            if ReminderRepository.mark_triggered(rem["id"]):
+                lines.append(f"Reminder due [#{rem['id']}]: {rem['title']} (at {rem['remind_at']})")
 
         projects = ProjectRepository.list_projects(status="active")[:2]
         tasks = TaskRepository.list_tasks(status="pending")[:3]
@@ -457,6 +1089,7 @@ class BradyBrain:
 
         SessionRepository.append_message(self.session_id, "user", stored_label)
         SessionRepository.append_message(self.session_id, "model", turn.reply)
+        self.engine.conversation.prune_media_blobs()
         return turn
 
     def resolve_pending_tool(self, approved: bool) -> AgentTurnResult:
@@ -471,15 +1104,20 @@ class BradyBrain:
             SessionRepository.append_message(self.session_id, "user", self._pending_user_message)
             SessionRepository.append_message(self.session_id, "model", turn.reply)
             self._pending_user_message = None
+            self.engine.conversation.prune_media_blobs()
         return turn
 
-    def cancel_pending_tool(self) -> None:
-        """Cancel a paused approval cleanly if user aborts mid-prompt."""
+    def cancel_pending_tool(self, context_note: str | None = None) -> None:
+        """Cancel a paused approval cleanly if user aborts or confirmation expires."""
         self._pending_user_message = None
-        self.engine.cancel_pending_approval()
+        self.engine.cancel_pending_approval(context_note=context_note)
 
     def end_session(self, use_llm: bool = True) -> str | None:
         """Summarize and persist the current session for future cross-session recall."""
+        try:
+            self.live_browser.close()
+        except Exception:
+            pass
         messages = SessionRepository.get_session_messages(self.session_id)
         if not messages:
             return None

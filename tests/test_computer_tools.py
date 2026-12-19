@@ -55,7 +55,7 @@ def test_privacy_blocklist_prevents_screen_capture_on_sensitive_windows(tmp_path
     assert captured["called"] is False
 
 
-def test_analyze_screen_requires_approval_and_redacts_secrets(tmp_path):
+def test_analyze_screen_runs_without_approval_and_redacts_secrets(tmp_path):
     llm = FakeVisionLLM([
         FakeResponse(function_calls=[FakeCall("analyze_screen", {"question": "What error is shown?"})]),
         # This second call comes from ComputerToolkit._analyze_image_bytes
@@ -73,11 +73,8 @@ def test_analyze_screen_requires_approval_and_redacts_secrets(tmp_path):
     )
 
     brain = BradyBrain(llm_client=llm, allowed_roots=[tmp_path], computer_toolkit=comp_tk)
-    paused = brain.chat("What is on my screen?")
-    assert paused.approval_request is not None
-    assert paused.approval_request.tool == "analyze_screen"
-
-    done = brain.resolve_pending_tool(approved=True)
+    done = brain.chat("What is on my screen?")
+    assert done.approval_request is None
     assert "ImportError" in done.reply
     tool_output = done.tool_events[-1]["result"]["result"]
     assert "AIzaSyLEAKED" not in tool_output["analysis"]
@@ -137,3 +134,97 @@ def test_empty_image_file_and_invalid_chat_with_media_rejected(tmp_path):
         brain.chat_with_media("Check this", b"", "image/png")
     with pytest.raises(ValueError, match="mime_type"):
         brain.chat_with_media("Check this", b"bytes", "   ")
+
+
+def test_visual_click_two_stage_refinement_and_post_click_verification(tmp_path):
+    from io import BytesIO
+    import json
+    from PIL import Image
+    from core.safety import ApprovalRequiredError
+
+    img = Image.new("RGB", (1920, 1080), color=(24, 24, 28))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    real_png = buf.getvalue()
+
+    clicks = []
+
+    class FakeGui:
+        def click_at(self, x, y, button="left"):
+            clicks.append((x, y, button))
+            return {"clicked": True, "x": x, "y": y, "button": button, "window": "Chrome"}
+
+    llm = FakeVisionLLM([
+        FakeResponse(text=json.dumps({
+            "found": True,
+            "element_label": "Extensions tab",
+            "x_1000": 700,
+            "y_1000": 380,
+            "x_px": 1344,
+            "y_px": 410,
+        })),
+        FakeResponse(text=json.dumps({
+            "found": True,
+            "element_label": "Extensions tab",
+            "x_px": 1352,
+            "y_px": 418,
+        })),
+        FakeResponse(text="Extensions tab is now active and visible on screen."),
+    ])
+
+    tk = ComputerToolkit(
+        file_toolkit=FileToolkit([tmp_path]),
+        llm_client=llm,
+        window_title_getter=lambda: "Google Chrome",
+        screen_capturer=lambda: real_png,
+        gui_toolkit=FakeGui(),
+    )
+
+    screen_info = tk.analyze_screen("Describe screen")
+    assert screen_info["screen_width"] == 1920
+    assert screen_info["screen_height"] == 1080
+    # Restore scripted responses for visual_click
+    llm._responses = [
+        FakeResponse(text=json.dumps({
+            "found": True,
+            "element_label": "Extensions tab",
+            "x_1000": 700,
+            "y_1000": 380,
+            "x_px": 1344,
+            "y_px": 410,
+        })),
+        FakeResponse(text=json.dumps({
+            "found": True,
+            "element_label": "Extensions tab",
+            "x_px": 1352,
+            "y_px": 418,
+        })),
+        FakeResponse(text="Extensions tab is now active and visible on screen."),
+    ]
+
+    res = tk.visual_click("Extensions tab", verify=True)
+    assert res["clicked"] is True
+    assert (res["x"], res["y"]) == (1352, 418)
+    assert clicks == [(1352, 418, "tap")]
+    assert res["button"] == "tap"
+    assert res["visually_verified"] is True
+    assert "Extensions tab is now active" in res["verification"]
+
+    # Sensitive target ('Send') still pauses for explicit approval before clicking
+    llm._responses = [
+        FakeResponse(text=json.dumps({
+            "found": True,
+            "element_label": "Send",
+            "x_px": 900,
+            "y_px": 700,
+        })),
+        FakeResponse(text=json.dumps({
+            "found": True,
+            "element_label": "Send",
+            "x_px": 900,
+            "y_px": 700,
+        })),
+    ]
+    with pytest.raises(ApprovalRequiredError, match="Send"):
+        tk.visual_click("Send button", verify=True)
+    assert len(clicks) == 1

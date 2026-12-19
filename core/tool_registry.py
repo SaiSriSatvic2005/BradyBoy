@@ -64,9 +64,6 @@ class ToolRegistry:
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
 
-    def list_names(self) -> list[str]:
-        return list(self._tools.keys())
-
     def to_gemini_tools(self) -> list[types.Tool]:
         """Convert all registered tools into Gemini declarations."""
         declarations = []

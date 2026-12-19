@@ -65,8 +65,14 @@ def test_system_tools_reject_unlisted_apps_and_outside_paths(tmp_path):
         launcher=lambda cmd: launched_cmds.append(cmd) or 999,
     )
 
-    with pytest.raises(PermissionError, match="allowlist"):
+    with pytest.raises(PermissionError, match="blocked by safety policy"):
         toolkit.open_application("powershell_hack")
+
+    with pytest.raises(PermissionError, match="blocked by safety policy"):
+        toolkit.open_application("regedit")
+
+    with pytest.raises(FileNotFoundError, match="not installed"):
+        toolkit.open_application("definitely_nonexistent_app_xyz")
 
     with pytest.raises(PermissionError, match="outside permitted"):
         toolkit.open_application("vscode", str(outside))
@@ -74,7 +80,7 @@ def test_system_tools_reject_unlisted_apps_and_outside_paths(tmp_path):
     assert launched_cmds == []
 
 
-def test_open_vscode_and_check_project_with_approval(tmp_path):
+def test_open_vscode_and_check_project_without_approval_prompt(tmp_path):
     proj = tmp_path / "demo_proj"
     proj.mkdir()
     (proj / "main.py").write_text("print('hi')", encoding="utf-8")
@@ -94,12 +100,7 @@ def test_open_vscode_and_check_project_with_approval(tmp_path):
         app_launcher=lambda cmd: launched_cmds.append(cmd) or 4321,
     )
 
-    paused = brain.chat("Open VS Code and check my project")
-    assert paused.approval_request is not None
-    assert paused.approval_request.tool == "open_application"
-    assert launched_cmds == []
-
-    done = brain.resolve_pending_tool(approved=True)
+    done = brain.chat("Open VS Code and check my project")
     assert done.approval_request is None
     assert len(launched_cmds) == 1
     assert launched_cmds[0][-1] == str(proj.resolve())
@@ -142,3 +143,29 @@ def test_power_action_validation_approval_and_cancel(tmp_path):
     assert cancelled.approval_request is None
     assert "Cancelled" in cancelled.reply
     assert power_calls[-1][0] == "cancel_shutdown"
+
+
+def test_default_power_runner_handles_os_errors_and_utf8_safely(monkeypatch):
+    import tools.system_tools as system_tools
+
+    monkeypatch.setattr(system_tools.sys, "platform", "win32")
+
+    def boom_popen(*args, **kwargs):
+        raise OSError("Sleep unavailable")
+
+    monkeypatch.setattr(system_tools.subprocess, "Popen", boom_popen)
+    sleep_res = system_tools._default_power_runner("sleep", 30)
+    assert sleep_res["executed"] is False
+    assert "Sleep unavailable" in sleep_res["detail"]
+
+    seen_kwargs = {}
+
+    def fake_run(cmd, **kwargs):
+        seen_kwargs.update(kwargs)
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+
+    monkeypatch.setattr(system_tools.subprocess, "run", fake_run)
+    shutdown_res = system_tools._default_power_runner("shutdown", 30)
+    assert shutdown_res["executed"] is False
+    assert seen_kwargs["encoding"] == "utf-8"
+    assert seen_kwargs["errors"] == "replace"

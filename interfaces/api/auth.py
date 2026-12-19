@@ -5,19 +5,30 @@ from fastapi import Header, HTTPException, WebSocket, status
 from config.settings import settings
 
 
+def _clean_secret_token(raw: str | None) -> str:
+    if not isinstance(raw, str):
+        return ""
+    val = raw.replace("\ufeff", "").replace("\u200b", "").strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        val = val[1:-1].strip()
+    return val
+
+
 class TokenVerifier:
     """Fail-closed Bearer token verifier for REST and WebSocket endpoints."""
 
     def __init__(self, expected_token: str | None = None):
         raw = expected_token if expected_token is not None else (os.getenv("BRADY_API_TOKEN") or settings.api_token)
-        if not isinstance(raw, str) or not raw.strip():
+        cleaned = _clean_secret_token(raw)
+        if not cleaned:
             raise ValueError("BRADY_API_TOKEN must be configured before starting the API.")
-        self.expected_token = raw.strip()
+        self.expected_token = cleaned
 
     def matches(self, candidate: str | None) -> bool:
-        if not isinstance(candidate, str) or not candidate:
+        cleaned = _clean_secret_token(candidate)
+        if not cleaned:
             return False
-        return secrets.compare_digest(candidate, self.expected_token)
+        return secrets.compare_digest(cleaned, self.expected_token)
 
     def verify_http(self, authorization: str | None = Header(default=None)) -> str:
         if not authorization or not authorization.lower().startswith("bearer "):
