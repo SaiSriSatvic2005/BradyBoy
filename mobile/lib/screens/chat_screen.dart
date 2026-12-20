@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../services/brady_api_client.dart';
@@ -122,9 +123,24 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  bool _isOfflineError(Object e) {
+    final lower = e.toString().toLowerCase();
+    return lower.contains('refused') ||
+        lower.contains('errno = 1225') ||
+        lower.contains('errno = 111') ||
+        lower.contains('timed out') ||
+        lower.contains('timeoutexception') ||
+        lower.contains('socket');
+  }
+
+  String get _offlineStatusLabel => Platform.isAndroid
+      ? 'Offline — tap ⚙ to set PC IP'
+      : 'Core Offline — relaunch Brady or wait for auto-restart';
+
   Future<void> _loadVoiceStatus() async {
     try {
       final st = await widget.client.getVoiceStatus();
+      widget.onConnectionStatusChanged?.call(true);
       if (!mounted) return;
       setState(() {
         _liveMicActive = (st['live_running'] as bool?) ?? false;
@@ -132,7 +148,17 @@ class _ChatScreenState extends State<ChatScreen> {
         _wakeWordEnabled = (st['wake_word_enabled'] as bool?) ?? true;
         _voiceStatus = (st['last_status'] ?? (_liveMicActive ? 'Listening...' : 'Mic Idle')).toString();
       });
-    } catch (_) {}
+    } catch (e) {
+      if (_isOfflineError(e)) {
+        widget.onConnectionStatusChanged?.call(false);
+        if (mounted) {
+          setState(() {
+            _liveMicActive = false;
+            _voiceStatus = _offlineStatusLabel;
+          });
+        }
+      }
+    }
   }
 
   void _recordVoiceTurn({
@@ -177,6 +203,25 @@ class _ChatScreenState extends State<ChatScreen> {
         _connectEvents();
       }
     });
+  }
+
+  Future<void> _handleWsDisconnect() async {
+    _wsConnected = false;
+    widget.onConnectionStatusChanged?.call(false);
+    try {
+      await widget.client.checkHealth();
+      if (!_disposed && mounted) {
+        widget.onConnectionStatusChanged?.call(true);
+      }
+    } catch (_) {
+      if (!_disposed && mounted) {
+        setState(() {
+          _liveMicActive = false;
+          _voiceStatus = _offlineStatusLabel;
+        });
+      }
+    }
+    _scheduleWsReconnect();
   }
 
   void _connectEvents() {
@@ -256,17 +301,14 @@ class _ChatScreenState extends State<ChatScreen> {
           } catch (_) {}
         },
         onError: (_) {
-          _wsConnected = false;
-          _scheduleWsReconnect();
+          _handleWsDisconnect();
         },
         onDone: () {
-          _wsConnected = false;
-          _scheduleWsReconnect();
+          _handleWsDisconnect();
         },
       );
     } catch (_) {
-      _wsConnected = false;
-      _scheduleWsReconnect();
+      _handleWsDisconnect();
     }
   }
 
@@ -288,6 +330,7 @@ class _ChatScreenState extends State<ChatScreen> {
           ? await widget.client.stopLiveVoice()
           : await widget.client.startLiveVoice();
       if (!mounted) return;
+      widget.onConnectionStatusChanged?.call(true);
       setState(() {
         _liveMicActive = (res['live_running'] as bool?) ?? !_liveMicActive;
         _voiceStatus = _liveMicActive ? 'Listening (Always-On)...' : 'Mic Idle';
@@ -295,12 +338,13 @@ class _ChatScreenState extends State<ChatScreen> {
     } catch (e) {
       if (!mounted) return;
       final errStr = e.toString().replaceFirst('Exception: ', '');
-      final offline = errStr.toLowerCase().contains('refused') ||
-          errStr.toLowerCase().contains('timed out') ||
-          errStr.toLowerCase().contains('timeoutexception') ||
-          errStr.toLowerCase().contains('socket');
+      final offline = _isOfflineError(e);
+      if (offline) {
+        widget.onConnectionStatusChanged?.call(false);
+      }
       setState(() {
-        _voiceStatus = offline ? 'Offline — tap ⚙ to set PC IP' : 'Mic Error';
+        if (offline) _liveMicActive = false;
+        _voiceStatus = offline ? _offlineStatusLabel : 'Mic Error';
         _messages.add(ChatMessage(
           sender: offline ? 'Connection Error' : 'Voice Error',
           text: errStr,
@@ -342,12 +386,13 @@ class _ChatScreenState extends State<ChatScreen> {
     } catch (e) {
       if (!mounted) return;
       final errStr = e.toString().replaceFirst('Exception: ', '');
-      final offline = errStr.toLowerCase().contains('refused') ||
-          errStr.toLowerCase().contains('timed out') ||
-          errStr.toLowerCase().contains('timeoutexception') ||
-          errStr.toLowerCase().contains('socket');
+      final offline = _isOfflineError(e);
+      if (offline) {
+        widget.onConnectionStatusChanged?.call(false);
+      }
       setState(() {
-        _voiceStatus = offline ? 'Offline — tap ⚙ to set PC IP' : 'Mic Error';
+        if (offline) _liveMicActive = false;
+        _voiceStatus = offline ? _offlineStatusLabel : 'Mic Error';
         _messages.add(ChatMessage(
           sender: offline ? 'Connection Error' : 'Mic Error',
           text: errStr,
@@ -423,8 +468,20 @@ class _ChatScreenState extends State<ChatScreen> {
       _scrollToBottom();
     } catch (e) {
       if (!mounted) return;
+      final offline = _isOfflineError(e);
+      if (offline) {
+        widget.onConnectionStatusChanged?.call(false);
+      }
       setState(() {
-        _messages.add(ChatMessage(sender: 'Error', text: e.toString(), isError: true));
+        if (offline) {
+          _liveMicActive = false;
+          _voiceStatus = _offlineStatusLabel;
+        }
+        _messages.add(ChatMessage(
+          sender: offline ? 'Connection Error' : 'Error',
+          text: e.toString().replaceFirst('Exception: ', ''),
+          isError: true,
+        ));
       });
       _scrollToBottom();
     } finally {

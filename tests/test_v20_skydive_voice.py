@@ -1230,3 +1230,85 @@ def test_natural_stop_vocative_wake_hallucination_and_gemini_live_stop(tmp_path)
         )
     )
     assert sess2._stop_event.is_set() is True
+
+
+def test_live_voice_refuses_overlapping_worker_and_local_mode_persists(tmp_path):
+    import threading
+    import time
+
+    release_old = threading.Event()
+    entered_count = {"n": 0}
+
+    def blocking_vad():
+        entered_count["n"] += 1
+        if entered_count["n"] == 1:
+            release_old.wait(timeout=30.0)
+        else:
+            time.sleep(0.05)
+        return None
+
+    class _DummyTTS:
+        provider = "edge"
+        preset_name = "batman"
+        voice = "batman"
+        is_speaking = False
+
+        def speak(self, _text):
+            return True
+
+        def stop(self):
+            return None
+
+    wav = _make_wav()
+    llm = HybridLLMClient(_ScriptedLLM([]), mode="hybrid")
+    brain = BradyBrain(llm_client=llm, allowed_roots=[tmp_path])
+    app = create_app(
+        brain=brain,
+        api_token="overlap-token",
+        enable_reminder_loop=False,
+        tts_engine=_DummyTTS(),
+        local_stt=SimpleNamespace(transcribe_wav=lambda _b: ""),
+        vad_recorder=blocking_vad,
+        mic_recorder=lambda duration_seconds=3.5: wav,
+    )
+    headers = {"Authorization": "Bearer overlap-token"}
+
+    with TestClient(app) as client:
+        # 1. Start live worker #1 (blocks inside vad_recorder)
+        r1 = client.post("/voice/live/start", headers=headers)
+        assert r1.status_code == 200
+        assert r1.json()["live_running"] is True
+        for _ in range(50):
+            if entered_count["n"] >= 1:
+                break
+            time.sleep(0.02)
+        assert entered_count["n"] == 1
+
+        # 2. Simulate stop setting live_running=False while worker #1 is still unwinding
+        stop_resp = client.post("/voice/live/stop", headers=headers)
+        assert stop_resp.status_code == 200
+        assert stop_resp.json()["live_running"] is False
+
+        # 3. Attempting start while worker #1 is still alive must NOT spawn a 2nd overlapping thread
+        r2 = client.post("/voice/live/start", headers=headers)
+        assert r2.status_code == 200
+        assert r2.json()["live_running"] is False
+        assert "still stopping" in r2.json()["last_status"].lower()
+        assert entered_count["n"] == 1
+
+        # 4. Once worker #1 exits, restarting succeeds normally
+        release_old.set()
+        time.sleep(0.2)
+        r3 = client.post("/voice/live/start", headers=headers)
+        assert r3.status_code == 200
+        assert r3.json()["live_running"] is True
+        r4 = client.post("/voice/live/stop", headers=headers)
+        assert r4.status_code == 200
+        assert r4.json()["live_running"] is False
+
+        # 5. Switching brain_mode to "local" updates API response and live HybridLLMClient
+        mode_resp = client.post("/voice/settings", json={"brain_mode": "local"}, headers=headers)
+        assert mode_resp.status_code == 200
+        assert mode_resp.json()["brain_mode"] == "local"
+        assert llm.mode == "local"
+        assert client.get("/voice/status", headers=headers).json()["brain_mode"] == "local"

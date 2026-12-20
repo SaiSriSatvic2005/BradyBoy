@@ -247,3 +247,58 @@ def test_desktop_host_helpers_and_toggle_live_mic(tmp_path, monkeypatch):
 
     host.shutdown()
     assert spawned[0]["proc"].terminated is True
+
+
+def test_desktop_host_watchdog_and_restart_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import threading
+    import time
+    import interfaces.windows_node.desktop_host as desktop_host_mod
+    from interfaces.windows_node.desktop_host import BradyDesktopHost
+
+    toasts: list[tuple[str, str]] = []
+    monkeypatch.setattr(desktop_host_mod, "show_windows_toast", lambda t, b: toasts.append((t, b)) or True)
+
+    host = BradyDesktopHost(api_url="http://127.0.0.1:9998", api_token="tok-wd", desktop_exe=tmp_path / "none.exe")
+    host._tray = SimpleNamespace(icon=None, stop=lambda: None)
+
+    restarted = {"n": 0}
+    restarted_ev = threading.Event()
+
+    def fake_ensure():
+        restarted["n"] += 1
+        host._core_proc = SimpleNamespace(poll=lambda: None, terminate=lambda: None, wait=lambda timeout=2: 0)
+        restarted_ev.set()
+
+    monkeypatch.setattr(host, "ensure_core_running", fake_ensure)
+
+    # Budget allows 5 restarts within 300s and blocks the 6th
+    host._restart_timestamps = [100.0, 110.0, 120.0, 130.0, 140.0]
+    assert host._can_auto_restart(now=200.0) is False
+    assert host._can_auto_restart(now=401.0) is True
+
+    # Reset and trigger watchdog on a crashed _core_proc
+    host._restart_timestamps = []
+    host._core_proc = SimpleNamespace(poll=lambda: 1)
+    wd = threading.Thread(target=host._core_watchdog_loop, kwargs={"poll_seconds": 0.02}, daemon=True)
+    wd.start()
+    assert restarted_ev.wait(timeout=2.0) is True
+    assert restarted["n"] == 1
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and not any(title == "Brady Core Recovered" for title, _ in toasts):
+        time.sleep(0.01)
+    assert any(title == "Brady Core Recovered" for title, _ in toasts)
+
+    host.shutdown()
+    wd.join(timeout=1.0)
+    assert wd.is_alive() is False
+
+    # Exhaust budget -> emits single stopped warning toast and refuses extra restart
+    host._shutting_down = False
+    host._restart_timestamps = [time.monotonic()] * 5
+    host._restart_budget_warned = False
+    before = restarted["n"]
+    assert host._recover_core_safely(count_toward_budget=True, announce=True) is False
+    assert host._recover_core_safely(count_toward_budget=True, announce=True) is False
+    assert restarted["n"] == before
+    assert sum(1 for title, _ in toasts if title == "Brady Core Stopped") == 1

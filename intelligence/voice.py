@@ -905,6 +905,7 @@ class LocalWhisperSTT:
         self._failed = False
         self._download_started = False
         self._lock = threading.Lock()
+        self._transcribe_lock = threading.Lock()
 
     def set_model(self, model_name: str) -> str:
         clean = (model_name or "").strip()
@@ -999,19 +1000,20 @@ class LocalWhisperSTT:
 
             # Outer WebRTC/WinMM VAD already endpoints speech; skip redundant Silero vad_filter
             # so brief 1-2 word commands aren't dropped and CPU decode starts immediately.
-            segments, _ = self._model.transcribe(
-                arr,
-                beam_size=1,
-                vad_filter=False,
-                condition_on_previous_text=False,
-                language="en",
-                initial_prompt=BRADY_WHISPER_INITIAL_PROMPT,
-            )
-            kept = [
-                seg.text.strip()
-                for seg in segments
-                if seg.text.strip() and getattr(seg, "no_speech_prob", 0.0) < 0.85
-            ]
+            with self._transcribe_lock:
+                segments, _ = self._model.transcribe(
+                    arr,
+                    beam_size=1,
+                    vad_filter=False,
+                    condition_on_previous_text=False,
+                    language="en",
+                    initial_prompt=BRADY_WHISPER_INITIAL_PROMPT,
+                )
+                kept = [
+                    seg.text.strip()
+                    for seg in segments
+                    if seg.text.strip() and getattr(seg, "no_speech_prob", 0.0) < 0.85
+                ]
             text = " ".join(kept).strip()
             return redact_secrets(text)
         except Exception:

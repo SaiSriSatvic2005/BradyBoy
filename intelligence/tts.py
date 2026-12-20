@@ -16,6 +16,7 @@ MAX_TTS_CHARS = 1500
 PIPER_MODEL_DIR = Path.home() / ".cache" / "brady" / "piper"
 DEFAULT_PIPER_VOICE = "en_US-ryan-medium"
 _PIPER_LOCK = threading.Lock()
+_AUDIO_OUT_LOCK = threading.Lock()
 _PIPER_CACHE: dict[str, object] = {}
 
 VOICE_PROFILES: dict[str, dict[str, str | None]] = {
@@ -214,33 +215,34 @@ def _speak_piper_streaming(
         clean = redact_secrets(text.strip())[:MAX_TTS_CHARS]
         stream = None
         played = False
-        try:
-            for chunk in voice.synthesize(clean):
-                if stop_event is not None and stop_event.is_set():
-                    break
-                pcm = getattr(chunk, "audio_int16_bytes", b"")
-                if not pcm:
-                    continue
-                sr = int(getattr(chunk, "sample_rate", 22050) or 22050)
-                ch = int(getattr(chunk, "sample_channels", 1) or 1)
-                if dsp_effect:
-                    arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-                    if ch > 1:
-                        arr = arr.reshape(-1, ch)
-                    processed = _apply_voice_dsp(arr, sr, dsp_effect)
-                    pcm = (np.clip(processed, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
-                if stream is None:
-                    stream = sd.RawOutputStream(samplerate=sr, channels=ch, dtype="int16")
-                    stream.start()
-                stream.write(pcm)
-                played = True
-        finally:
-            if stream is not None:
-                try:
-                    stream.stop()
-                    stream.close()
-                except Exception:
-                    pass
+        with _AUDIO_OUT_LOCK:
+            try:
+                for chunk in voice.synthesize(clean):
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    pcm = getattr(chunk, "audio_int16_bytes", b"")
+                    if not pcm:
+                        continue
+                    sr = int(getattr(chunk, "sample_rate", 22050) or 22050)
+                    ch = int(getattr(chunk, "sample_channels", 1) or 1)
+                    if dsp_effect:
+                        arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                        if ch > 1:
+                            arr = arr.reshape(-1, ch)
+                        processed = _apply_voice_dsp(arr, sr, dsp_effect)
+                        pcm = (np.clip(processed, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                    if stream is None:
+                        stream = sd.RawOutputStream(samplerate=sr, channels=ch, dtype="int16")
+                        stream.start()
+                    stream.write(pcm)
+                    played = True
+            finally:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                        stream.close()
+                    except Exception:
+                        pass
         return played
     except Exception:
         return False

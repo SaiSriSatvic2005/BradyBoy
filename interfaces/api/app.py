@@ -102,6 +102,7 @@ def _discover_lan_urls(port: int) -> list[str]:
                 capture_output=True,
                 text=True,
                 timeout=1.5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 shell=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
@@ -1250,10 +1251,19 @@ def create_app(
     @app.post("/voice/live/start", dependencies=[Depends(verifier.verify_http)])
     async def start_live_voice():
         nonlocal live_stop_event, live_external_stop_event, live_thread, gemini_live_session
+        # Wait briefly outside voice_lock if a previous live worker is still tearing down
+        prev_thread = live_thread
+        if prev_thread is not None and prev_thread.is_alive() and not voice_state["live_running"]:
+            await anyio.to_thread.run_sync(prev_thread.join, 3.0)
+
         with voice_lock:
             gemini_alive = bool(gemini_live_session is not None and gemini_live_session.is_running)
-            whisper_alive = bool(live_thread is not None and live_thread.is_alive() and voice_state["live_running"])
-            if gemini_alive or whisper_alive:
+            whisper_thread_alive = bool(live_thread is not None and live_thread.is_alive())
+            if gemini_alive or (whisper_thread_alive and voice_state["live_running"]):
+                return await get_voice_status()
+            if whisper_thread_alive:
+                # Never spawn a second overlapping worker (prevents duplicate turns & native PortAudio/ONNX crashes)
+                voice_state["last_status"] = "Previous mic session is still stopping — try again in a second."
                 return await get_voice_status()
 
             loop = asyncio.get_running_loop()
@@ -1550,8 +1560,9 @@ def create_app(
                             shared_mic_ctx.__exit__(None, None, None)
                         except Exception:
                             pass
-                    voice_state["live_running"] = False
-                    voice_state["last_status"] = "Idle"
+                    if live_thread is threading.current_thread():
+                        voice_state["live_running"] = False
+                        voice_state["last_status"] = "Idle"
                     try:
                         if not loop.is_closed():
                             asyncio.run_coroutine_threadsafe(
@@ -1587,7 +1598,7 @@ def create_app(
             "live_running": False,
         })
         if live_thread is not None and live_thread.is_alive():
-            await anyio.to_thread.run_sync(live_thread.join, 2.0)
+            await anyio.to_thread.run_sync(live_thread.join, 4.0)
         return await get_voice_status()
 
     @app.post("/speaker/enroll", dependencies=[Depends(verifier.verify_http)])

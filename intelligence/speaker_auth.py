@@ -26,6 +26,7 @@ NEURAL_SPEAKER_MODEL_PATH = (
 )
 
 _NEURAL_EXTRACTOR_LOCK = threading.Lock()
+_NEURAL_INFER_LOCK = threading.Lock()
 _NEURAL_EXTRACTOR_CACHE: dict[str, object] = {}
 
 
@@ -309,13 +310,14 @@ def extract_neural_wav_voiceprint(
     signal = np.clip(signal * (0.08 / rms), -0.95, 0.95).astype(np.float32)
 
     extractor = _get_neural_extractor(target)
-    stream = extractor.create_stream()
-    stream.accept_waveform(16000, signal)
-    stream.input_finished()
-    if not extractor.is_ready(stream):
-        raise ValueError("Audio stream was insufficient for neural voiceprint extraction.")
+    with _NEURAL_INFER_LOCK:
+        stream = extractor.create_stream()
+        stream.accept_waveform(16000, signal)
+        stream.input_finished()
+        if not extractor.is_ready(stream):
+            raise ValueError("Audio stream was insufficient for neural voiceprint extraction.")
 
-    vec = np.asarray(extractor.compute(stream), dtype=np.float64)
+        vec = np.asarray(extractor.compute(stream), dtype=np.float64)
     norm = float(np.linalg.norm(vec))
     if norm <= 1e-12 or not np.all(np.isfinite(vec)):
         raise ValueError("Neural speaker extractor produced an invalid embedding.")

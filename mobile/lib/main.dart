@@ -297,6 +297,11 @@ class _BradyHomeShellState extends State<BradyHomeShell> {
       return 'You entered 127.0.0.1, which points to your phone itself—not your PC.\n'
           'Open Brady Desktop on your PC → Settings (gear icon) and enter the shown Phone URL (e.g. http://10.x.x.x:8765).';
     }
+    if (!Platform.isAndroid && isLoopback && (lower.contains('refused') || lower.contains('errno = 1225'))) {
+      return 'Brady Core is not running on $targetUrl (connection refused).\n'
+          'Relaunch Brady AI Assistant (or wait a few seconds for auto-restart).\n'
+          'If it keeps stopping, check %LOCALAPPDATA%\\BradyAI\\logs\\desktop_core.log.';
+    }
     if (lower.contains('timeoutexception') || lower.contains('timed out')) {
       return 'Connection timed out reaching $targetUrl.\n'
           'Check:\n'
@@ -319,7 +324,8 @@ class _BradyHomeShellState extends State<BradyHomeShell> {
     String? testStatus;
     bool testOk = false;
     bool testing = false;
-    bool hasGeminiKey = false;
+    bool? hasGeminiKey;
+    bool coreOffline = false;
     bool obscureToken = true;
     bool obscureGeminiKey = true;
     String serverApiHost = '';
@@ -336,7 +342,24 @@ class _BradyHomeShellState extends State<BradyHomeShell> {
       try {
         final st = await _client.getSetupStatus();
         hasGeminiKey = (st['gemini_api_key_configured'] as bool?) ?? false;
-      } catch (_) {}
+        if (mounted && !_connected) {
+          setState(() => _connected = true);
+        }
+      } catch (e) {
+        final lower = e.toString().toLowerCase();
+        if (lower.contains('refused') ||
+            lower.contains('errno = 1225') ||
+            lower.contains('timed out') ||
+            lower.contains('timeoutexception') ||
+            lower.contains('socket')) {
+          coreOffline = true;
+          testOk = false;
+          testStatus = _friendlyConnectionError(_client.baseUrl, e);
+          if (mounted && _connected) {
+            setState(() => _connected = false);
+          }
+        }
+      }
     }
 
     if (!mounted) {
@@ -395,9 +418,13 @@ class _BradyHomeShellState extends State<BradyHomeShell> {
                       autocorrect: false,
                       enableSuggestions: false,
                       decoration: InputDecoration(
-                        labelText: hasGeminiKey
-                            ? 'Update Gemini API Key (saved)'
-                            : 'Gemini API Key (not set)',
+                        labelText: hasGeminiKey == null
+                            ? (coreOffline
+                                ? 'Gemini API Key (Core offline — could not verify)'
+                                : 'Gemini API Key (status unavailable)')
+                            : hasGeminiKey
+                                ? 'Update Gemini API Key (saved)'
+                                : 'Gemini API Key (not set)',
                         hintText: 'Leave blank to keep existing',
                         suffixIcon: IconButton(
                           tooltip: obscureGeminiKey ? 'Show key' : 'Hide key',
@@ -575,6 +602,11 @@ class _BradyHomeShellState extends State<BradyHomeShell> {
         client: _client,
         connectionVersion: _connectionVersion,
         isActive: _selectedIndex == 2,
+        onConnectionStatusChanged: (ok) {
+          if (mounted && _connected != ok) {
+            setState(() => _connected = ok);
+          }
+        },
       ),
       InspectorScreen(
         client: _client,

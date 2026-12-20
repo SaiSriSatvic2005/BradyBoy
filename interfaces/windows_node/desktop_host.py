@@ -201,6 +201,12 @@ class BradyDesktopHost:
         self.desktop_exe = desktop_exe or find_desktop_executable()
         self._core_proc: subprocess.Popen | None = None
         self._ui_proc: subprocess.Popen | None = None
+        self._core_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._shutting_down = False
+        self._restart_timestamps: list[float] = []
+        self._restart_budget_warned = False
+        self._watchdog_thread: threading.Thread | None = None
         self._tray = None
         self._hotkey = GlobalHotkeyListener(self.open_or_focus_ui)
 
@@ -216,67 +222,130 @@ class BradyDesktopHost:
             return False
 
     def ensure_core_running(self, timeout_seconds: float = 25.0) -> None:
-        if self.is_core_healthy():
-            try:
-                auth_resp = requests.get(
-                    f"{self.api_url}/voice/status",
-                    headers=self._headers,
-                    timeout=2.5,
-                )
-                if auth_resp.status_code in {401, 403}:
-                    raise RuntimeError(
-                        f"Another Brady Core instance is already running at {self.api_url} "
-                        "with a DIFFERENT BRADY_API_TOKEN (for example, dev repo server vs installed Brady.exe). "
-                        "Close the other Brady instance and relaunch."
-                    )
-            except RuntimeError:
-                raise
-            except Exception:
-                pass
-            return
-        if IS_PACKAGED:
-            cmd = [str(Path(sys.executable).resolve()), "--core"]
-        else:
-            python_exe = Path(sys.executable)
-            if python_exe.name.lower() == "pythonw.exe":
-                candidate = python_exe.with_name("python.exe")
-                if candidate.is_file():
-                    python_exe = candidate
-            cmd = [str(python_exe), "-m", "interfaces.api"]
-        env = {
-            **os.environ,
-            "BRADY_API_TOKEN": self.api_token,
-            "BRADY_DATA_DIR": str(PROJECT_ROOT),
-            "BRADY_DB_PATH": str(PROJECT_ROOT / "database" / "brady_memory.db"),
-        }
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        log_dir = PROJECT_ROOT / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        core_log = open(log_dir / "desktop_core.log", "a", encoding="utf-8", errors="replace")
-        try:
-            self._core_proc = subprocess.Popen(
-                cmd,
-                cwd=str(PROJECT_ROOT),
-                env=env,
-                stdout=core_log,
-                stderr=subprocess.STDOUT,
-                creationflags=creation_flags,
-                shell=False,
-            )
-        finally:
-            core_log.close()
-        deadline = time.monotonic() + timeout_seconds
-        while time.monotonic() < deadline:
+        with self._core_lock:
             if self.is_core_healthy():
+                try:
+                    auth_resp = requests.get(
+                        f"{self.api_url}/voice/status",
+                        headers=self._headers,
+                        timeout=2.5,
+                    )
+                    if auth_resp.status_code in {401, 403}:
+                        raise RuntimeError(
+                            f"Another Brady Core instance is already running at {self.api_url} "
+                            "with a DIFFERENT BRADY_API_TOKEN (for example, dev repo server vs installed Brady.exe). "
+                            "Close the other Brady instance and relaunch."
+                        )
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
                 return
-            if self._core_proc.poll() is not None:
-                raise RuntimeError(
-                    f"Brady FastAPI Core exited unexpectedly during startup (check {log_dir / 'desktop_core.log'})."
+            if self._shutting_down:
+                return
+            if IS_PACKAGED:
+                cmd = [str(Path(sys.executable).resolve()), "--core"]
+            else:
+                python_exe = Path(sys.executable)
+                if python_exe.name.lower() == "pythonw.exe":
+                    candidate = python_exe.with_name("python.exe")
+                    if candidate.is_file():
+                        python_exe = candidate
+                cmd = [str(python_exe), "-m", "interfaces.api"]
+            env = {
+                **os.environ,
+                "BRADY_API_TOKEN": self.api_token,
+                "BRADY_DATA_DIR": str(PROJECT_ROOT),
+                "BRADY_DB_PATH": str(PROJECT_ROOT / "database" / "brady_memory.db"),
+            }
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            log_dir = PROJECT_ROOT / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            core_log = open(log_dir / "desktop_core.log", "a", encoding="utf-8", errors="replace")
+            try:
+                self._core_proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(PROJECT_ROOT),
+                    env=env,
+                    stdout=core_log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=creation_flags,
+                    shell=False,
                 )
-            time.sleep(0.25)
-        raise TimeoutError("Timed out waiting for Brady FastAPI Core to become ready.")
+            finally:
+                core_log.close()
+            deadline = time.monotonic() + timeout_seconds
+            while time.monotonic() < deadline:
+                if self._shutting_down:
+                    return
+                if self.is_core_healthy():
+                    self._restart_budget_warned = False
+                    return
+                if self._core_proc.poll() is not None:
+                    raise RuntimeError(
+                        f"Brady FastAPI Core exited unexpectedly during startup (check {log_dir / 'desktop_core.log'})."
+                    )
+                time.sleep(0.25)
+            raise TimeoutError("Timed out waiting for Brady FastAPI Core to become ready.")
+
+    def _can_auto_restart(self, now: float | None = None, window_seconds: float = 300.0, max_restarts: int = 5) -> bool:
+        ts = time.monotonic() if now is None else now
+        self._restart_timestamps = [t for t in self._restart_timestamps if (ts - t) < window_seconds]
+        return len(self._restart_timestamps) < max_restarts
+
+    def _recover_core_safely(self, *, count_toward_budget: bool = False, announce: bool = True) -> bool:
+        if self._shutting_down:
+            return False
+        if count_toward_budget:
+            now = time.monotonic()
+            if not self._can_auto_restart(now=now):
+                if not self._restart_budget_warned:
+                    self._restart_budget_warned = True
+                    show_windows_toast(
+                        "Brady Core Stopped",
+                        "Brady Core restarted too many times. Check desktop_core.log and click Open Brady to retry.",
+                    )
+                return False
+            self._restart_timestamps.append(now)
+        try:
+            self.ensure_core_running()
+            if self._tray is not None:
+                self._tray.icon = create_tray_icon_image(active=False)
+            if announce and not self._shutting_down:
+                show_windows_toast("Brady Core Recovered", "Brady Core restarted automatically.")
+            return True
+        except Exception as err:
+            if not self._shutting_down:
+                show_windows_toast("Brady Core Error", redact_secrets(str(err)))
+            return False
+
+    def _core_watchdog_loop(self, poll_seconds: float = 5.0) -> None:
+        consecutive_offline = 0
+        while not self._shutting_down:
+            if self._stop_event.wait(poll_seconds):
+                break
+            if self._shutting_down:
+                break
+            proc = self._core_proc
+            if proc is not None and proc.poll() is not None:
+                consecutive_offline = 0
+                self._recover_core_safely(count_toward_budget=True, announce=True)
+                continue
+            if proc is None and not self.is_core_healthy():
+                consecutive_offline += 1
+                if consecutive_offline >= 2:
+                    consecutive_offline = 0
+                    self._recover_core_safely(count_toward_budget=True, announce=True)
+                continue
+            consecutive_offline = 0
 
     def open_or_focus_ui(self) -> None:
+        if not self._shutting_down and not self.is_core_healthy():
+            threading.Thread(
+                target=self._recover_core_safely,
+                kwargs={"count_toward_budget": False, "announce": True},
+                daemon=True,
+            ).start()
         try:
             from tools.window_tools import WindowToolkit
 
@@ -311,6 +380,8 @@ class BradyDesktopHost:
 
     def toggle_live_mic(self) -> bool:
         try:
+            if not self.is_core_healthy():
+                self.ensure_core_running()
             st = requests.get(f"{self.api_url}/voice/status", headers=self._headers, timeout=4).json()
             running = bool(st.get("live_running"))
             endpoint = "/voice/live/stop" if running else "/voice/live/start"
@@ -337,6 +408,8 @@ class BradyDesktopHost:
         threading.Thread(target=_worker, daemon=True).start()
 
     def shutdown(self) -> None:
+        self._shutting_down = True
+        self._stop_event.set()
         self._hotkey.stop()
         try:
             requests.post(f"{self.api_url}/voice/live/stop", headers=self._headers, timeout=2)
@@ -404,7 +477,11 @@ class BradyDesktopHost:
     def run(self, open_ui_on_start: bool = True) -> None:
         import pystray
 
+        self._shutting_down = False
+        self._stop_event.clear()
         self.ensure_core_running()
+        self._watchdog_thread = threading.Thread(target=self._core_watchdog_loop, daemon=True)
+        self._watchdog_thread.start()
         self._hotkey.start()
         if open_ui_on_start:
             self.open_or_focus_ui()

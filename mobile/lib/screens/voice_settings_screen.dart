@@ -5,12 +5,14 @@ class VoiceSettingsScreen extends StatefulWidget {
   final BradyApiClient client;
   final int connectionVersion;
   final bool isActive;
+  final ValueChanged<bool>? onConnectionStatusChanged;
 
   const VoiceSettingsScreen({
     super.key,
     required this.client,
     this.connectionVersion = 0,
     this.isActive = false,
+    this.onConnectionStatusChanged,
   });
 
   @override
@@ -23,7 +25,18 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
   Map<String, dynamic> _brainStatus = const {};
   bool _loading = false;
   bool _enrolling = false;
+  bool _isError = false;
   String? _statusMsg;
+
+  bool _isOfflineError(Object e) {
+    final lower = e.toString().toLowerCase();
+    return lower.contains('refused') ||
+        lower.contains('errno = 1225') ||
+        lower.contains('errno = 111') ||
+        lower.contains('timed out') ||
+        lower.contains('timeoutexception') ||
+        lower.contains('socket');
+  }
 
   @override
   void initState() {
@@ -43,6 +56,7 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
   Future<void> _loadAll() async {
     setState(() {
       _loading = true;
+      _isError = false;
       _statusMsg = null;
     });
     try {
@@ -51,15 +65,27 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
         widget.client.getVoiceStatus(),
         widget.client.getBrainStatus().catchError((_) => <String, dynamic>{}),
       ]);
+      widget.onConnectionStatusChanged?.call(true);
       if (!mounted) return;
       setState(() {
         _speakerStatus = results[0];
         _voiceStatus = results[1];
         _brainStatus = results[2];
+        _isError = false;
       });
     } catch (e) {
+      final offline = _isOfflineError(e);
+      if (offline) {
+        widget.onConnectionStatusChanged?.call(false);
+      }
       if (!mounted) return;
-      setState(() => _statusMsg = e.toString());
+      final clean = e.toString().replaceFirst('Exception: ', '');
+      setState(() {
+        _isError = true;
+        _statusMsg = offline
+            ? 'Brady Core is offline — cannot load voice settings until Core is running.\n$clean'
+            : clean;
+      });
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -68,38 +94,56 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
   Future<void> _enrollFromMic() async {
     setState(() {
       _enrolling = true;
+      _isError = false;
       _statusMsg = 'Listening for 5 voice phrases on your PC mic... Speak clearly when prompted.';
     });
     try {
       final res = await widget.client.enrollSpeakerFromMic(phrases: 5);
+      widget.onConnectionStatusChanged?.call(true);
       if (!mounted) return;
       setState(() {
+        _isError = false;
         _statusMsg =
             'Enrolled ${res['engine']} (${res['sample_count']} phrases, consistency=${res['consistency_min']}-${res['consistency_mean']}, threshold=${res['threshold']}).';
       });
       await _loadAll();
     } catch (e) {
+      final offline = _isOfflineError(e);
+      if (offline) widget.onConnectionStatusChanged?.call(false);
       if (!mounted) return;
-      setState(() => _statusMsg = e.toString());
+      setState(() {
+        _isError = true;
+        _statusMsg = e.toString().replaceFirst('Exception: ', '');
+      });
     } finally {
       if (mounted) setState(() => _enrolling = false);
     }
   }
 
   Future<void> _deleteVoiceprint() async {
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _isError = false;
+    });
     try {
       final res = await widget.client.deleteSpeakerEnroll();
+      widget.onConnectionStatusChanged?.call(true);
       if (!mounted) return;
       setState(() {
+        _isError = false;
         _statusMsg = (res['deleted'] == true)
             ? 'Deleted enrolled owner voiceprint.'
             : 'No enrolled voiceprint found.';
       });
       await _loadAll();
     } catch (e) {
+      final offline = _isOfflineError(e);
+      if (offline) widget.onConnectionStatusChanged?.call(false);
       if (!mounted) return;
-      setState(() => _statusMsg = e.toString());
+      setState(() {
+        _isError = true;
+        _statusMsg = e.toString().replaceFirst('Exception: ', '');
+      });
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -119,7 +163,10 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
     String? cloudModel,
     String? geminiLiveModel,
   }) async {
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _isError = false;
+    });
     try {
       final updated = await widget.client.updateVoiceSettings(
         speakReplies: speakReplies,
@@ -135,16 +182,28 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
         cloudModel: cloudModel,
         geminiLiveModel: geminiLiveModel,
       );
+      widget.onConnectionStatusChanged?.call(true);
       final brain = await widget.client.getBrainStatus().catchError((_) => _brainStatus);
       if (!mounted) return;
       setState(() {
         _voiceStatus = updated;
         _brainStatus = brain;
+        _isError = false;
         _statusMsg = 'Voice & engine settings updated (${updated['brain_mode'] ?? brainMode ?? 'ok'}).';
       });
     } catch (e) {
+      final offline = _isOfflineError(e);
+      if (offline) {
+        widget.onConnectionStatusChanged?.call(false);
+      }
       if (!mounted) return;
-      setState(() => _statusMsg = e.toString().replaceFirst('Exception: ', ''));
+      final clean = e.toString().replaceFirst('Exception: ', '');
+      setState(() {
+        _isError = true;
+        _statusMsg = offline
+            ? 'Brady Core is offline — cannot change mode until Core is running.\n$clean'
+            : clean;
+      });
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -153,19 +212,27 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
   Future<void> _previewVoice(String voiceName, bool fastTts) async {
     setState(() {
       _loading = true;
+      _isError = false;
       _statusMsg = 'Playing "$voiceName" voice preview...';
     });
     try {
       final res = await widget.client.previewVoice(ttsVoice: voiceName, fastTts: fastTts);
+      widget.onConnectionStatusChanged?.call(true);
       if (!mounted) return;
       setState(() {
+        _isError = false;
         _statusMsg = res['played'] == true
             ? 'Previewed "${res['voice']}" (${res['provider']}).'
             : 'Preview did not play audio.';
       });
     } catch (e) {
+      final offline = _isOfflineError(e);
+      if (offline) widget.onConnectionStatusChanged?.call(false);
       if (!mounted) return;
-      setState(() => _statusMsg = e.toString().replaceFirst('Exception: ', ''));
+      setState(() {
+        _isError = true;
+        _statusMsg = e.toString().replaceFirst('Exception: ', '');
+      });
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -248,10 +315,19 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
           if (_loading || _enrolling) const LinearProgressIndicator(),
           if (_statusMsg != null)
             Card(
-              color: Theme.of(context).colorScheme.secondaryContainer,
+              color: _isError
+                  ? Theme.of(context).colorScheme.errorContainer
+                  : Theme.of(context).colorScheme.secondaryContainer,
               child: Padding(
                 padding: const EdgeInsets.all(12),
-                child: Text(_statusMsg!),
+                child: Text(
+                  _statusMsg!,
+                  style: TextStyle(
+                    color: _isError
+                        ? Theme.of(context).colorScheme.onErrorContainer
+                        : Theme.of(context).colorScheme.onSecondaryContainer,
+                  ),
+                ),
               ),
             ),
           Card(
