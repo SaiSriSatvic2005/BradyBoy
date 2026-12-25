@@ -1,35 +1,17 @@
 from collections import deque
 from dataclasses import dataclass
-import re
 import time
 from typing import Any, Callable
 
 from core.safety import redact_secrets
 from intelligence.speaker_auth import SpeakerAuthenticator
 from intelligence.tts import TTSEngine
-from intelligence.voice import classify_local_voice_intent
+from intelligence.voice import classify_local_voice_intent, extract_flexible_wake_command
 
 
 def extract_wake_command(transcript: str, wake_word: str = "hey brady") -> tuple[bool, str]:
-    """
-    Check whether transcript starts with or invokes the wake word (e.g. 'Hey Brady').
-    Returns (wake_detected, remaining_command_text).
-    """
-    if not isinstance(transcript, str) or not transcript.strip():
-        return False, ""
-
-    tokens = [re.escape(part) for part in wake_word.strip().lower().split() if part]
-    if not tokens:
-        return True, transcript.strip()
-
-    # Match optional punctuation/whitespace around wake phrase, e.g. 'Hey, Brady: open chrome'
-    pattern = r"^\s*" + r"[\s,]+".join(tokens) + r"(?:[\s,:;!?.\-]+(.*))?$"
-    match = re.match(pattern, transcript.strip(), flags=re.IGNORECASE | re.DOTALL)
-    if not match:
-        return False, transcript.strip()
-
-    remainder = (match.group(1) or "").strip()
-    return True, remainder
+    """Delegate wake-word extraction to the single shared helper in intelligence.voice."""
+    return extract_flexible_wake_command(transcript, wake_word=wake_word)
 
 
 @dataclass(frozen=True)

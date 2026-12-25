@@ -1,11 +1,12 @@
 from dataclasses import dataclass
 from io import BytesIO
 import math
+import os
 from pathlib import Path
 import secrets
 import struct
 import threading
-from typing import Callable
+from typing import Any, Callable
 import wave
 
 import numpy as np
@@ -278,6 +279,18 @@ def _get_neural_extractor(model_path: Path):
         return extractor
 
 
+def warmup_neural_speaker_model(model_path: Path | None = None) -> bool:
+    """Preload the cached CAM++ speaker ONNX extractor to eliminate first-turn voice cold start."""
+    target = model_path or NEURAL_SPEAKER_MODEL_PATH
+    if not is_neural_speaker_model_ready(target):
+        return False
+    try:
+        _get_neural_extractor(target)
+        return True
+    except Exception:
+        return False
+
+
 def extract_neural_wav_voiceprint(
     audio_bytes: bytes,
     model_path: Path | None = None,
@@ -324,15 +337,16 @@ def extract_neural_wav_voiceprint(
     return (vec / norm).tolist()
 
 
-def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
-    if len(vec_a) != len(vec_b) or not vec_a:
+def cosine_similarity(vec_a: list[float] | np.ndarray, vec_b: list[float] | np.ndarray) -> float:
+    if len(vec_a) != len(vec_b) or len(vec_a) == 0:
         raise ValueError("Voiceprint vector dimension mismatch.")
-    dot = sum(a * b for a, b in zip(vec_a, vec_b))
-    norm_a = math.sqrt(sum(a * a for a in vec_a))
-    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    a = np.asarray(vec_a, dtype=np.float64)
+    b = np.asarray(vec_b, dtype=np.float64)
+    norm_a = float(np.linalg.norm(a))
+    norm_b = float(np.linalg.norm(b))
     if norm_a <= 1e-12 or norm_b <= 1e-12:
         return 0.0
-    return dot / (norm_a * norm_b)
+    return float(np.dot(a, b) / (norm_a * norm_b))
 
 
 @dataclass(frozen=True)
@@ -360,6 +374,29 @@ class SpeakerAuthenticator:
         self.neural_threshold = neural_threshold
         self.fallback_passphrase = fallback_passphrase
         self.audit = audit_logger or AuditLogger()
+        self._owner_vec_cache: tuple[tuple[Any, ...], np.ndarray] | None = None
+
+    def _invalidate_owner_cache(self) -> None:
+        self._owner_vec_cache = None
+
+    def _get_normalized_profile_vec(self, label: str, profile: dict) -> np.ndarray:
+        emb = profile["embedding"]
+        key = (
+            os.environ.get("BRADY_DB_PATH", ""),
+            label,
+            profile.get("id"),
+            profile.get("updated_at"),
+            profile.get("sample_count"),
+            len(emb),
+        )
+        if self._owner_vec_cache is not None and self._owner_vec_cache[0] == key:
+            return self._owner_vec_cache[1]
+        arr = np.asarray(emb, dtype=np.float64)
+        norm = float(np.linalg.norm(arr))
+        if norm > 1e-12:
+            arr = arr / norm
+        self._owner_vec_cache = (key, arr)
+        return arr
 
     @classmethod
     def create_advanced(
@@ -394,6 +431,7 @@ class SpeakerAuthenticator:
     def delete_profile(self, label: str = "owner") -> bool:
         """Delete an enrolled speaker profile and record the action in audit logs."""
         deleted = SpeakerProfileRepository.delete_profile(label=label)
+        self._invalidate_owner_cache()
         self.audit.record(
             "speaker_auth",
             "SENSITIVE",
@@ -487,6 +525,7 @@ class SpeakerAuthenticator:
             embedding=normalized,
             sample_count=len(samples),
         )
+        self._invalidate_owner_cache()
         eff_thresh = self.neural_threshold if dim == 512 else self.threshold
         return {
             "enrolled": True,
@@ -557,7 +596,13 @@ class SpeakerAuthenticator:
                 reply_message=UNKNOWN_SPEAKER_REPLY,
             )
 
-        score = cosine_similarity(incoming, profile["embedding"])
+        owner_vec = self._get_normalized_profile_vec(label, profile)
+        incoming_arr = np.asarray(incoming, dtype=np.float64)
+        in_norm = float(np.linalg.norm(incoming_arr))
+        if in_norm <= 1e-12:
+            score = 0.0
+        else:
+            score = float(np.dot(incoming_arr / in_norm, owner_vec))
         if threshold_override is not None:
             active_threshold = max(0.20, min(0.99, float(threshold_override)))
 

@@ -7,6 +7,7 @@ from memory.database import get_db_path
 
 ALLOWED_RUNTIME_KEYS = {
     "speak_replies",
+    "voice_reply_mode",
     "wake_word_enabled",
     "tts_voice",
     "fast_tts",
@@ -18,6 +19,19 @@ ALLOWED_RUNTIME_KEYS = {
     "local_chat_model",
     "cloud_model",
     "gemini_live_model",
+    # Floating widget settings
+    "desktop_widget_enabled",
+    "desktop_widget_size",
+    "desktop_widget_opacity",
+    "desktop_widget_layout",
+    "desktop_widget_auto_theme",
+    "in_app_orb_enabled",
+    "in_app_orb_size",
+    "widget_orbs_enabled",
+    "widget_reminders_orb_hidden",
+    # UX comfort & onboarding
+    "comfort_preset",
+    "onboarding_completed",
 }
 
 

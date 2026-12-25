@@ -146,15 +146,21 @@ def test_power_action_validation_approval_and_cancel(tmp_path):
 
 
 def test_default_power_runner_handles_os_errors_and_utf8_safely(monkeypatch):
+    from types import SimpleNamespace
     import tools.system_tools as system_tools
 
     monkeypatch.setattr(system_tools.sys, "platform", "win32")
 
-    def boom_popen(*args, **kwargs):
+    calls = []
+
+    def boom_suspend(hibernate, force_critical, disable_wake):
+        calls.append((hibernate, force_critical, disable_wake))
         raise OSError("Sleep unavailable")
 
-    monkeypatch.setattr(system_tools.subprocess, "Popen", boom_popen)
+    fake_windll = SimpleNamespace(powrprof=SimpleNamespace(SetSuspendState=boom_suspend))
+    monkeypatch.setattr(system_tools.ctypes, "windll", fake_windll)
     sleep_res = system_tools._default_power_runner("sleep", 30)
+    assert calls == [(False, False, False)]
     assert sleep_res["executed"] is False
     assert "Sleep unavailable" in sleep_res["detail"]
 

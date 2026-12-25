@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../services/brady_api_client.dart';
+import '../theme/brady_theme.dart';
 
 class VoiceSettingsScreen extends StatefulWidget {
   final BradyApiClient client;
@@ -151,6 +152,7 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
 
   Future<void> _updateVoice({
     bool? speakReplies,
+    String? voiceReplyMode,
     bool? wakeWordEnabled,
     String? ttsVoice,
     String? sttModel,
@@ -170,6 +172,7 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
     try {
       final updated = await widget.client.updateVoiceSettings(
         speakReplies: speakReplies,
+        voiceReplyMode: voiceReplyMode,
         wakeWordEnabled: wakeWordEnabled,
         ttsVoice: ttsVoice,
         sttModel: sttModel,
@@ -246,6 +249,10 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
     final samples = _speakerStatus['sample_count'] ?? 0;
 
     final speakReplies = (_voiceStatus['speak_replies'] as bool?) ?? true;
+    final voiceReplyMode = const ['smart', 'always', 'off']
+            .contains((_voiceStatus['voice_reply_mode'] ?? 'smart').toString())
+        ? (_voiceStatus['voice_reply_mode'] ?? 'smart').toString()
+        : 'smart';
     final wakeWord = (_voiceStatus['wake_word_enabled'] as bool?) ?? true;
     final fastTts = (_voiceStatus['fast_tts'] as bool?) ?? false;
     final liveEngine = (_voiceStatus['live_engine'] ?? 'whisper').toString();
@@ -339,8 +346,8 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                   Row(
                     children: [
                       Icon(
-                        enrolled ? Icons.verified_user : Icons.shield_outlined,
-                        color: enrolled ? Colors.greenAccent : Colors.amberAccent,
+                        enrolled ? Icons.verified_user_outlined : Icons.shield_outlined,
+                        color: enrolled ? const Color(0xFF7EC09E) : const Color(0xFFC4B39B),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
@@ -363,7 +370,7 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                     children: [
                       FilledButton.icon(
                         onPressed: (_enrolling || _loading || enrolled) ? null : _enrollFromMic,
-                        icon: const Icon(Icons.record_voice_over),
+                        icon: const Icon(Icons.record_voice_over_outlined, size: 18),
                         label: Text(_enrolling ? 'Recording 5 Phrases...' : 'Enroll Voiceprint (PC Mic)'),
                       ),
                       OutlinedButton.icon(
@@ -389,10 +396,24 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Speak Replies (TTS)'),
-                    subtitle: const Text('Play Brady responses out loud with neural voice DSP'),
+                    subtitle: const Text('Master voice output toggle (use mode below to stay silent on actions)'),
                     value: speakReplies,
                     onChanged: _loading ? null : (v) => _updateVoice(speakReplies: v),
                   ),
+                  _buildDropdownSetting(
+                    label: 'Voice Reply Mode:',
+                    maxWidth: 280,
+                    value: voiceReplyMode,
+                    items: const {
+                      'smart': 'Smart — Silent on live actions (Fastest)',
+                      'always': 'Always — Speak every reply',
+                      'off': 'Off — Never speak aloud',
+                    },
+                    onChanged: (v) {
+                      if (!_loading) _updateVoice(voiceReplyMode: v);
+                    },
+                  ),
+                  const SizedBox(height: 6),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Require "Hey Brady" Wake Word'),
@@ -431,7 +452,7 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                       ),
                       OutlinedButton.icon(
                         onPressed: _loading ? null : () => _previewVoice(activeVoice, fastTts),
-                        icon: const Icon(Icons.volume_up, size: 16),
+                        icon: const Icon(Icons.volume_up_outlined, size: 16),
                         label: const Text('Preview'),
                       ),
                     ],
@@ -490,15 +511,15 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                     children: [
                       Icon(
                         brainMode == 'local'
-                            ? Icons.offline_bolt
+                            ? Icons.offline_bolt_outlined
                             : brainMode == 'cloud'
-                                ? Icons.cloud
-                                : Icons.hub,
+                                ? Icons.cloud_outlined
+                                : Icons.hub_outlined,
                         color: brainMode == 'local'
-                            ? Colors.greenAccent
+                            ? const Color(0xFF7EC09E)
                             : brainMode == 'cloud'
-                                ? Colors.lightBlueAccent
-                                : Colors.amberAccent,
+                                ? const Color(0xFF8FB4C7)
+                                : const Color(0xFFC4B39B),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
@@ -511,9 +532,9 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                     width: double.infinity,
                     child: SegmentedButton<String>(
                       segments: const [
-                        ButtonSegment(value: 'local', icon: Icon(Icons.wifi_off, size: 16), label: Text('Local')),
-                        ButtonSegment(value: 'hybrid', icon: Icon(Icons.hub, size: 16), label: Text('Hybrid')),
-                        ButtonSegment(value: 'cloud', icon: Icon(Icons.cloud, size: 16), label: Text('Cloud')),
+                        ButtonSegment(value: 'local', icon: Icon(Icons.wifi_off_outlined, size: 16), label: Text('Local')),
+                        ButtonSegment(value: 'hybrid', icon: Icon(Icons.hub_outlined, size: 16), label: Text('Hybrid')),
+                        ButtonSegment(value: 'cloud', icon: Icon(Icons.cloud_outlined, size: 16), label: Text('Cloud')),
                       ],
                       selected: {brainMode},
                       onSelectionChanged: _loading ? null : (sel) => _updateVoice(brainMode: sel.first),
@@ -580,11 +601,12 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
           const SizedBox(height: 12),
           const Card(
             child: ListTile(
-              leading: Icon(Icons.keyboard),
+              leading: Icon(Icons.keyboard_outlined),
               title: Text('Windows Desktop Shortcuts'),
               subtitle: Text(
-                'Press Alt+Space anywhere when Brady Tray Host is running to focus/restore this window. '
-                'Right-click the tray icon for quick Live Mic toggle or 1-Turn Voice Command.',
+                'Alt+Space opens the Quick Command bar from anywhere. '
+                'Double-Esc stops Brady immediately. Moving your mouse or typing while Brady clicks '
+                'hands control right back to you automatically.',
               ),
             ),
           ),
@@ -597,9 +619,9 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
     return Chip(
       visualDensity: VisualDensity.compact,
       avatar: Icon(
-        isLocal ? Icons.memory : Icons.cloud,
+        isLocal ? Icons.memory_outlined : Icons.cloud_outlined,
         size: 14,
-        color: isLocal ? Colors.greenAccent : Colors.lightBlueAccent,
+        color: isLocal ? const Color(0xFF7EC09E) : const Color(0xFF8FB4C7),
       ),
       label: Text('$label: $value', style: const TextStyle(fontSize: 11)),
     );
@@ -612,32 +634,24 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
     required Map<String, String> items,
     required ValueChanged<String> onChanged,
   }) {
-    return Wrap(
-      crossAxisAlignment: WrapCrossAlignment.center,
-      spacing: 12,
-      runSpacing: 4,
-      children: [
-        Text(label),
-        ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: maxWidth),
-          child: DropdownButton<String>(
-            isExpanded: true,
-            value: value,
-            items: [
-              for (final entry in items.entries)
-                DropdownMenuItem(
-                  value: entry.key,
-                  child: Text(entry.value, overflow: TextOverflow.ellipsis),
-                ),
-            ],
-            onChanged: _loading
-                ? null
-                : (val) {
-                    if (val != null) onChanged(val);
-                  },
+    final safeValue = items.containsKey(value) ? value : items.keys.first;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 12,
+        runSpacing: 6,
+        children: [
+          Text(label),
+          BradyGlassDropdown<String>(
+            value: safeValue,
+            items: items,
+            maxWidth: maxWidth,
+            enabled: !_loading,
+            onChanged: onChanged,
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

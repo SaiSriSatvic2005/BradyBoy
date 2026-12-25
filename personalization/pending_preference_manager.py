@@ -32,10 +32,11 @@ def create_pending_preference(
     try:
         connection = get_connection()
         cursor = connection.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
 
         now = datetime.now(timezone.utc).isoformat()
 
-        # Clear stale expired proposals first so they never block new proposals
+        # Clear stale expired proposals first & commit so they never linger or block new proposals
         cursor.execute("""
             UPDATE pending_preferences
             SET status = 'expired'
@@ -55,9 +56,27 @@ def create_pending_preference(
         existing = cursor.fetchone()
 
         if existing:
+            connection.commit()
             return {
                 "status": "already_pending",
                 "pending_id": existing[0]
+            }
+
+        cursor.execute("""
+            SELECT id
+            FROM pending_preferences
+            WHERE event_type = ?
+            AND context_key = ?
+            AND status = 'approved'
+            LIMIT 1
+        """, (event_type.strip(), context_key.strip()))
+
+        approved_row = cursor.fetchone()
+        if approved_row:
+            connection.commit()
+            return {
+                "status": "already_approved",
+                "pending_id": approved_row[0]
             }
 
         cursor.execute("""
@@ -77,6 +96,7 @@ def create_pending_preference(
             if rejected_at.tzinfo is None:
                 rejected_at = rejected_at.replace(tzinfo=timezone.utc)
             if datetime.now(timezone.utc) - rejected_at < timedelta(days=7):
+                connection.commit()
                 return {
                     "status": "recently_rejected",
                     "pending_id": rejected[0]

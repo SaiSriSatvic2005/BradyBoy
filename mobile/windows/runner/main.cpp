@@ -25,8 +25,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
-  Win32Window::Point origin(40, 30);
-  Win32Window::Size size(1180, 760);
+  int scr_w = ::GetSystemMetrics(SM_CXSCREEN);
+  int scr_h = ::GetSystemMetrics(SM_CYSCREEN);
+  UINT win_w = 1240;
+  UINT win_h = 790;
+  UINT origin_x = scr_w > static_cast<int>(win_w) ? static_cast<UINT>((scr_w - win_w) / 2) : 40;
+  UINT origin_y = scr_h > static_cast<int>(win_h) ? static_cast<UINT>((scr_h - win_h) / 2) : 24;
+  Win32Window::Point origin(origin_x, origin_y);
+  Win32Window::Size size(win_w, win_h);
   if (!window.Create(L"Brady AI Assistant", origin, size)) {
     return EXIT_FAILURE;
   }

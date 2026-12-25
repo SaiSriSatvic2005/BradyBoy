@@ -1,6 +1,7 @@
 import base64
 import json
 import re
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +11,9 @@ from google.genai import types
 import requests
 
 from config.settings import settings
+
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
 
 
 _TOOL_KEYWORD_BOOSTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -29,7 +33,14 @@ _TOOL_KEYWORD_BOOSTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("system", "disk", "os", "python", "git", "branch", "status", "repo"), ("get_system_info", "inspect_project_status")),
     (("shutdown", "shut down", "restart", "reboot", "lock", "sleep", "power", "cancel"), ("assistant_control", "power_action", "cancel_pending_shutdown")),
     (("stop", "mute", "quiet", "pause", "standby"), ("assistant_control",)),
-    (("volume", "louder", "quieter", "music", "track", "song", "hotkey", "press", "scroll"), ("gui_hotkey", "gui_scroll")),
+    (("volume", "louder", "quieter", "music", "track", "song", "hotkey", "press", "scroll", "brightness", "mute"), ("set_volume", "get_volume", "set_mute", "set_brightness", "get_brightness", "gui_hotkey", "gui_scroll")),
+    (("copy", "paste", "attach", "upload", "dialog", "whatsapp", "discord"), ("copy_image_to_clipboard", "copy_file_to_clipboard", "select_file_in_dialog", "gui_hotkey", "visual_click")),
+    (("paint", "draw", "sketch", "illustrate", "picture", "figure", "color", "colour", "artwork", "canvas", "mspaint", "mask", "portrait"), ("paint_generate_art", "paint_trace_reference", "paint_live_sketch_image", "paint_open", "paint_draw_preset", "paint_draw_scene", "paint_live_draw")),
+)
+
+_COMPILED_BOOSTS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = tuple(
+    (re.compile(r"\b(?:" + "|".join(re.escape(t) for t in triggers) + r")\b", re.IGNORECASE), names)
+    for triggers, names in _TOOL_KEYWORD_BOOSTS
 )
 
 _PURE_CHAT_RE = re.compile(
@@ -73,8 +84,8 @@ def _select_relevant_tools(
     lowered = clean_user.lower()
     user_tokens = {tok for tok in re.findall(r"[a-z0-9]+", lowered) if len(tok) >= 3}
     boosted: set[str] = set(active_tool_names)
-    for triggers, tool_names in _TOOL_KEYWORD_BOOSTS:
-        if any(t in lowered for t in triggers):
+    for pattern, tool_names in _COMPILED_BOOSTS:
+        if pattern.search(clean_user):
             boosted.update(tool_names)
 
     scored: list[tuple[int, int, dict[str, Any]]] = []
@@ -126,7 +137,7 @@ class LocalVLMClient:
         model: str | None = None,
         chat_model: str | None = None,
         timeout_seconds: float = 90.0,
-        probe_cache_ttl: float = 3.0,
+        probe_cache_ttl: float = 15.0,
     ):
         raw_url = (base_url if base_url is not None else settings.local_llm_url).strip().rstrip("/")
         self.base_url = raw_url or "http://127.0.0.1:11434"
@@ -135,25 +146,69 @@ class LocalVLMClient:
         self.chat_model = (raw_chat or "").strip()
         self.timeout_seconds = float(timeout_seconds)
         self.probe_cache_ttl = float(probe_cache_ttl)
+        self.keep_alive = "15m"
         self._probe_cache: tuple[float, dict[str, Any]] | None = None
+        self._probe_lock = threading.Lock()
+        self._http_tls = threading.local()
         self.last_used_model: str = self.model
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._http_tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._http_tls.session = sess
+        return sess
+
+    def _http_get(self, url: str, **kwargs):
+        if requests.get is not _ORIG_REQUESTS_GET:
+            return requests.get(url, **kwargs)
+        return self._get_session().get(url, **kwargs)
+
+    def _http_post(self, url: str, **kwargs):
+        if requests.post is not _ORIG_REQUESTS_POST:
+            return requests.post(url, **kwargs)
+        return self._get_session().post(url, **kwargs)
+
+    def warmup(self, model: str | None = None, timeout: float = 20.0) -> bool:
+        """Send an empty Ollama generate request to pre-load the model into RAM/VRAM."""
+        if self._is_openai_style():
+            return False
+        probe = self.is_available(timeout=2.0, use_cache=True)
+        if not probe.get("available"):
+            return False
+        target = (model or probe.get("chat_model") or self.model).strip()
+        if not target:
+            return False
+        try:
+            resp = self._http_post(
+                f"{self.base_url}/api/generate",
+                json={"model": target, "prompt": "", "stream": False, "keep_alive": self.keep_alive},
+                timeout=(3.0, timeout),
+            )
+            return resp.status_code == 200
+        except Exception:
+            return False
 
     def _is_openai_style(self) -> bool:
         return self.base_url.endswith("/v1") or ":8080" in self.base_url
 
     def invalidate_probe_cache(self) -> None:
-        self._probe_cache = None
+        with self._probe_lock:
+            self._probe_cache = None
 
     def is_available(self, timeout: float = 2.5, use_cache: bool = True) -> dict[str, Any]:
         """Fast TTL-cached health probe against local Ollama or OpenAI-compatible endpoint."""
         now = time.monotonic()
-        if (
-            use_cache
-            and self._probe_cache is not None
-            and (now - self._probe_cache[0]) < self.probe_cache_ttl
-            and self._probe_cache[1].get("model") == self.model
-        ):
-            return dict(self._probe_cache[1])
+        with self._probe_lock:
+            if (
+                use_cache
+                and self._probe_cache is not None
+                and (now - self._probe_cache[0]) < self.probe_cache_ttl
+                and self._probe_cache[1].get("model") == self.model
+                and self._probe_cache[1].get("base_url") == self.base_url
+                and self._probe_cache[1].get("req_chat_model") == self.chat_model
+            ):
+                return dict(self._probe_cache[1])
 
         parsed = urlparse(self.base_url)
         if parsed.scheme not in {"http", "https"}:
@@ -167,11 +222,12 @@ class LocalVLMClient:
                 "chat_model": self.chat_model or self.model,
                 "models": [],
             }
-            self._probe_cache = (now, res)
+            with self._probe_lock:
+                self._probe_cache = (now, res)
             return dict(res)
         try:
             if not self._is_openai_style():
-                resp = requests.get(f"{self.base_url}/api/tags", timeout=timeout)
+                resp = self._http_get(f"{self.base_url}/api/tags", timeout=timeout)
                 if resp.status_code == 200:
                     data = resp.json()
                     models = [str(m.get("name", "")) for m in data.get("models", []) if m.get("name")]
@@ -187,13 +243,16 @@ class LocalVLMClient:
                         "chat_model_installed": chat_installed,
                         "backend": "ollama",
                         "model": self.model,
+                        "base_url": self.base_url,
+                        "req_chat_model": self.chat_model,
                         "chat_model": preferred_chat if chat_installed else self.model,
                         "models": models,
                     }
-                    self._probe_cache = (now, res)
+                    with self._probe_lock:
+                        self._probe_cache = (now, res)
                     return dict(res)
             v1_base = self.base_url if self.base_url.endswith("/v1") else f"{self.base_url}/v1"
-            resp = requests.get(f"{v1_base}/models", timeout=timeout)
+            resp = self._http_get(f"{v1_base}/models", timeout=timeout)
             if resp.status_code == 200:
                 data = resp.json()
                 models = [str(m.get("id", "")) for m in data.get("data", []) if m.get("id")]
@@ -207,7 +266,8 @@ class LocalVLMClient:
                     "chat_model": self.chat_model or self.model,
                     "models": models,
                 }
-                self._probe_cache = (now, res)
+                with self._probe_lock:
+                    self._probe_cache = (now, res)
                 return dict(res)
         except Exception:
             pass
@@ -218,10 +278,13 @@ class LocalVLMClient:
             "chat_model_installed": False,
             "backend": "offline",
             "model": self.model,
+            "base_url": self.base_url,
+            "req_chat_model": self.chat_model,
             "chat_model": self.chat_model or self.model,
             "models": [],
         }
-        self._probe_cache = (now, res)
+        with self._probe_lock:
+            self._probe_cache = (now, res)
         return dict(res)
 
     @staticmethod
@@ -390,9 +453,13 @@ class LocalVLMClient:
             raw_args = fn.get("arguments", {})
             if isinstance(raw_args, str):
                 try:
-                    args = json.loads(raw_args)
+                    loaded = json.loads(raw_args)
+                    if not isinstance(loaded, dict):
+                        continue
+                    args = loaded
                 except json.JSONDecodeError:
-                    args = {}
+                    # Never silently execute a tool with empty {} args on malformed JSON!
+                    continue
             elif isinstance(raw_args, dict):
                 args = raw_args
             else:
@@ -465,17 +532,26 @@ class LocalVLMClient:
             }
             if filtered_tools:
                 payload["tools"] = filtered_tools
-            resp = requests.post(f"{v1_base}/chat/completions", json=payload, timeout=self.timeout_seconds)
+            resp = self._http_post(
+                f"{v1_base}/chat/completions",
+                json=payload,
+                timeout=(5.0, self.timeout_seconds),
+            )
             resp.raise_for_status()
             data = resp.json()
             msg = ((data.get("choices") or [{}])[0]).get("message") or {}
             return self._wrap_response(str(msg.get("content") or ""), msg.get("tool_calls"))
 
-        # Keep local prompts compact on CPU so tool loops respond fast without timing out
+        # Keep local prompts compact on CPU while preserving any verified user memory snippet
         compact_messages = list(messages)
         if not has_images and compact_messages and compact_messages[0].get("role") == "system":
             sys_txt = str(compact_messages[0].get("content") or "")
             if len(sys_txt) > 1200:
+                memory_snippet = ""
+                marker = "Known context about the user"
+                if marker in sys_txt:
+                    tail = sys_txt.split(marker, 1)[1].strip()
+                    memory_snippet = "\n\nKnown context:\n" + tail[:500]
                 compact_messages[0] = {
                     "role": "system",
                     "content": (
@@ -485,6 +561,7 @@ class LocalVLMClient:
                         "open_url_in_browser(url='gmail', browser='brave') directly—never ask the user for well-known URLs "
                         "and never pass url= to open_application. "
                         "Never call power_action to stop Brady itself—use assistant_control instead."
+                        + memory_snippet
                     ),
                 }
 
@@ -492,7 +569,7 @@ class LocalVLMClient:
             "model": target_model,
             "messages": compact_messages,
             "stream": False,
-            "keep_alive": "3m",
+            "keep_alive": self.keep_alive,
             "options": {
                 "num_ctx": 4096 if has_images else 2048,
                 "temperature": 0.1,
@@ -503,7 +580,11 @@ class LocalVLMClient:
             payload["think"] = False
         if filtered_tools:
             payload["tools"] = filtered_tools
-        resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout_seconds)
+        resp = self._http_post(
+            f"{self.base_url}/api/chat",
+            json=payload,
+            timeout=(5.0, self.timeout_seconds),
+        )
         if resp.status_code in {400, 404}:
             # Recover automatically when a non-vision model was handed an image (400) or a stale tag wasn't installed (404).
             probe = self.is_available(use_cache=False)
@@ -527,7 +608,11 @@ class LocalVLMClient:
                 else:
                     payload.pop("think", None)
                 self.last_used_model = alt_model
-                resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout_seconds)
+                resp = self._http_post(
+                    f"{self.base_url}/api/chat",
+                    json=payload,
+                    timeout=(5.0, self.timeout_seconds),
+                )
         resp.raise_for_status()
         data = resp.json()
         msg = data.get("message") or {}
@@ -536,6 +621,56 @@ class LocalVLMClient:
         if not content and not tool_calls and msg.get("thinking"):
             content = str(msg.get("thinking")).strip()
         return self._wrap_response(content, tool_calls)
+
+    def generate_stream(
+        self,
+        contents: list[types.Content] | str,
+        system_instruction: str = "",
+        tools: list[types.Tool] | None = None,
+        model: str | None = None,
+    ):
+        """Yield streamed response chunks from Ollama /api/chat (falls back cleanly to single chunk on OpenAI compat)."""
+        is_oai = self._is_openai_style()
+        openai_tools = self._tools_to_openai(tools)
+        messages = self._contents_to_messages(contents, system_instruction, openai_format=is_oai)
+        has_images = self._messages_have_images(messages)
+        target_model = self._select_model_for_messages(has_images, model)
+        filtered_tools = _select_relevant_tools(openai_tools, messages, max_tools=8) if openai_tools else []
+        self.last_used_model = target_model
+
+        if is_oai or filtered_tools:
+            yield self.generate(contents, system_instruction=system_instruction, tools=tools, model=model)
+            return
+
+        payload = {
+            "model": target_model,
+            "messages": messages,
+            "stream": True,
+            "keep_alive": self.keep_alive,
+            "options": {"num_ctx": 4096 if has_images else 2048, "temperature": 0.1, "num_predict": 384},
+        }
+        if "qwen3" in target_model.lower() and not has_images:
+            payload["think"] = False
+        resp = self._http_post(
+            f"{self.base_url}/api/chat",
+            json=payload,
+            stream=True,
+            timeout=(5.0, self.timeout_seconds),
+        )
+        resp.raise_for_status()
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if not raw_line:
+                continue
+            try:
+                data = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            msg = data.get("message") or {}
+            delta = str(msg.get("content") or "")
+            if delta:
+                yield SimpleNamespace(text=delta, function_calls=[])
+            if data.get("done"):
+                break
 
 
 class HybridLLMClient:
@@ -591,6 +726,7 @@ class HybridLLMClient:
         system_instruction: str = "",
         tools: list[types.Tool] | None = None,
         model: str | None = None,
+        allow_local_fallback: bool = True,
     ):
         if self.mode == "local":
             res = self.local.generate(contents, system_instruction=system_instruction, tools=tools, model=model)
@@ -610,11 +746,43 @@ class HybridLLMClient:
             self.last_model = str(getattr(self.cloud, "last_used_model", getattr(self.cloud, "model", "")))
             return res
         except Exception:
-            if self.local.is_available().get("available"):
+            if allow_local_fallback and self.local.is_available().get("available"):
                 res = self.local.generate(contents, system_instruction=system_instruction, tools=tools)
                 self.last_route = "hybrid_local_fallback"
                 self.last_model = str(getattr(self.local, "last_used_model", self.local.model))
                 return res
+            raise
+
+    def generate_stream(
+        self,
+        contents: list[types.Content],
+        system_instruction: str = "",
+        tools: list[types.Tool] | None = None,
+        model: str | None = None,
+    ):
+        """Stream partial response chunks from active brain route (local, cloud, or hybrid with fallback)."""
+        if self.mode == "local":
+            self.last_route = "local"
+            yield from self.local.generate_stream(contents, system_instruction=system_instruction, tools=tools, model=model)
+            self.last_model = str(getattr(self.local, "last_used_model", self.local.model))
+            return
+        stream_fn = getattr(self.cloud, "generate_stream", None)
+        if not callable(stream_fn):
+            yield self.generate(contents, system_instruction=system_instruction, tools=tools, model=model)
+            return
+        try:
+            self.last_route = "cloud" if self.mode == "cloud" else "hybrid_cloud"
+            emitted_any = False
+            for chunk in stream_fn(contents, system_instruction=system_instruction, tools=tools, model=model):
+                emitted_any = True
+                yield chunk
+            self.last_model = str(getattr(self.cloud, "last_used_model", getattr(self.cloud, "model", "")))
+        except Exception:
+            if not emitted_any and self.mode == "hybrid" and self.local.is_available().get("available"):
+                self.last_route = "hybrid_local_fallback"
+                yield from self.local.generate_stream(contents, system_instruction=system_instruction, tools=tools)
+                self.last_model = str(getattr(self.local, "last_used_model", self.local.model))
+                return
             raise
 
     def vision_generate(
@@ -633,7 +801,14 @@ class HybridLLMClient:
             except Exception:
                 if self.mode == "local":
                     raise
-        return self.generate(contents, system_instruction=system_instruction, tools=tools, model=model)
+        # Never silently fall back to 90-120s CPU qwen3-vl:2b during interactive cloud clicks/vision!
+        return self.generate(
+            contents,
+            system_instruction=system_instruction,
+            tools=tools,
+            model=model,
+            allow_local_fallback=False,
+        )
 
     def generate_json(
         self,

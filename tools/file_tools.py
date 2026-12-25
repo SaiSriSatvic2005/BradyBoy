@@ -1,5 +1,6 @@
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -59,6 +60,11 @@ _PROTECTED_OS_WRITE_PREFIXES = (
 def _is_protected_os_write_dir(resolved: Path) -> bool:
     """Prevent destructive moves/renames inside core Windows OS directories even with all-drives access."""
     s = str(resolved).lower().rstrip("\\/")
+    # Strip Windows extended-length path prefixes (\\?\ or \\?\UNC\)
+    if s.startswith("\\\\?\\unc\\"):
+        s = "\\\\" + s[8:]
+    elif s.startswith("\\\\?\\"):
+        s = s[4:]
     # Drop drive prefix (e.g. "c:") so check applies uniformly
     if len(s) >= 2 and s[1] == ":":
         s = s[2:]
@@ -242,10 +248,12 @@ class FileToolkit:
         applied_moves: list[dict[str, str]] = []
         try:
             # Stage any source whose path conflicts with a destination folder OR another planned destination filename
+            stage_root = target_resolved / ".brady_stage_tmp"
             for move in moves:
                 src = Path(move["src"])
                 if (src in dest_dirs or src in dst_paths) and src.is_file() and src not in staged_sources:
-                    staged = _unique_destination(src.with_name(f".brady_stage_{src.name}"), set())
+                    stage_root.mkdir(parents=True, exist_ok=True)
+                    staged = _unique_destination(stage_root / src.name, set())
                     shutil.move(str(src), str(staged))
                     staged_sources[src] = staged
 
@@ -282,6 +290,76 @@ class FileToolkit:
             "moves": applied_moves,
         }
 
+    def search_files(
+        self,
+        directory: str,
+        query: str,
+        *,
+        max_results: int = 25,
+        max_depth: int = 4,
+    ) -> dict[str, Any]:
+        """Recursively search filenames (and small text previews) inside a permitted directory."""
+        clean_q = (query or "").strip().lower()
+        if not clean_q:
+            raise ValueError("Search query cannot be empty.")
+        target = self.resolve_safe_path(directory)
+        if not target.is_dir():
+            raise NotADirectoryError(f"Not a directory: '{target}'.")
+
+        cap = max(1, min(100, int(max_results)))
+        matches: list[dict[str, Any]] = []
+        queue: list[tuple[Path, int]] = [(target, 0)]
+        skip_dirs = {".git", ".venv", "node_modules", "__pycache__", ".dart_tool", "build"}
+        while queue and len(matches) < cap:
+            cur, depth = queue.pop(0)
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if len(matches) >= cap:
+                            break
+                        if entry.name in skip_dirs:
+                            continue
+                        try:
+                            full = Path(entry.path).resolve()
+                            if not self._is_accessible_entry(full):
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if depth < max_depth:
+                                    queue.append((full, depth + 1))
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            if clean_q in entry.name.lower():
+                                matches.append({"path": str(full), "match": "filename", "size_bytes": entry.stat().st_size})
+                                continue
+                            if full.suffix.lower() in {".txt", ".md", ".csv", ".json", ".py", ".log"} and entry.stat().st_size <= 256_000:
+                                with open(full, "r", encoding="utf-8", errors="ignore") as fh:
+                                    snippet = fh.read(4096)
+                                if clean_q in snippet.lower():
+                                    matches.append({"path": str(full), "match": "content", "size_bytes": entry.stat().st_size})
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return {"directory": str(target), "query": query.strip(), "matches": matches}
+
+    def list_undo_history(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return recent reversible file undo log entries."""
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, action_type, target_dir, created_at
+                FROM undo_logs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, min(50, int(limit))),),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
     def execute_organize_directory(self, directory: str) -> dict[str, Any]:
         """Move loose files into extension category folders and record a reversible undo manifest."""
         plan = self.plan_organize_directory(directory)
@@ -292,7 +370,8 @@ class FileToolkit:
         ext = item.suffix.lower()
         try:
             if ext in {".txt", ".md", ".csv", ".json", ".log"}:
-                return item.read_text(encoding="utf-8", errors="ignore")[:max_chars]
+                with open(item, "r", encoding="utf-8", errors="ignore") as fh:
+                    return fh.read(max_chars)
             if ext == ".pdf":
                 from pypdf import PdfReader
 
@@ -328,11 +407,11 @@ class FileToolkit:
             cat_l = cat.lower()
             score = 0
             for token in re.findall(r"[a-z0-9]+", cat_l):
-                if token in haystack:
+                if re.search(r"\b" + re.escape(token) + r"\b", haystack):
                     score += 3
                 for hint_key, hints in keyword_hints.items():
                     if hint_key in token:
-                        score += sum(2 for h in hints if h in haystack)
+                        score += sum(2 for h in hints if re.search(r"\b" + re.escape(h) + r"\b", haystack))
             if ext in {".png", ".jpg", ".jpeg", ".webp", ".svg", ".psd", ".fig"} and any(
                 w in cat_l for w in ("design", "asset", "image", "photo", "media")
             ):
@@ -464,6 +543,7 @@ class FileToolkit:
             candidates.append((self._capture_timestamp(item), item.name.lower(), item))
 
         candidates.sort(key=lambda row: (row[0], row[1]))
+        candidate_paths = {c[2] for c in candidates}
         moves: list[dict[str, str]] = []
         reserved: set[Path] = set()
         pad_width = max(2, len(str(start_index + len(candidates))))
@@ -474,9 +554,10 @@ class FileToolkit:
                 reserved.add(desired)
                 continue
             # Allow naming into another candidate's old slot cleanly via _apply_moves_with_undo two-phase staging
-            while desired in reserved or (desired.exists() and desired not in {c[2] for c in candidates}):
-                idx_extra = len(reserved) + 1
-                desired = target / f"{new_stem}_{idx_extra}{item.suffix}"
+            suffix = 1
+            while desired in reserved or (desired.exists() and desired not in candidate_paths):
+                desired = target / f"{new_stem}_{suffix}{item.suffix}"
+                suffix += 1
             reserved.add(desired)
             moves.append({
                 "src": str(item),
@@ -571,3 +652,202 @@ class FileToolkit:
             }
         finally:
             conn.close()
+
+    def analyze_disk_usage(
+        self,
+        directory: str = ".",
+        max_depth: int = 2,
+        top_n: int = 15,
+        max_files: int = 50000,
+    ) -> dict[str, Any]:
+        """Fast read-only disk bloat analyzer returning top folders, largest files, and extension totals."""
+        target = self.resolve_safe_path(directory)
+        if not target.is_dir():
+            raise ValueError(f"Directory does not exist: '{target}'.")
+        depth_cap = max(1, min(6, int(max_depth)))
+        top_cap = max(1, min(50, int(top_n)))
+        file_cap = max(100, min(200000, int(max_files)))
+
+        total_bytes = 0
+        scanned_files = 0
+        skipped = 0
+        truncated = False
+        ext_bytes: dict[str, int] = {}
+        folder_bytes: dict[str, int] = {}
+        largest: list[tuple[int, str]] = []
+
+        root_parts = len(target.parts)
+        for cur_root, dirs, files in os.walk(target, topdown=True):
+            cur_path = Path(cur_root)
+            rel_depth = len(cur_path.parts) - root_parts
+            # Skip forbidden folders and hidden heavy virtual envs
+            dirs[:] = [
+                d for d in dirs
+                if not d.lower() in {".git", ".venv", "__pycache__", "node_modules"}
+                and self._is_accessible_entry(cur_path / d)
+            ]
+            if rel_depth >= depth_cap:
+                dirs[:] = []
+
+            for fname in files:
+                if scanned_files >= file_cap:
+                    truncated = True
+                    break
+                fpath = cur_path / fname
+                try:
+                    if not self._is_accessible_entry(fpath) or fpath.is_symlink():
+                        skipped += 1
+                        continue
+                    size = int(fpath.stat().st_size)
+                except OSError:
+                    skipped += 1
+                    continue
+                scanned_files += 1
+                total_bytes += size
+                ext = fpath.suffix.lower() or "(no ext)"
+                ext_bytes[ext] = ext_bytes.get(ext, 0) + size
+                # Attribute bytes to immediate top-level child folder (or root)
+                if rel_depth == 0:
+                    bucket = "(root files)"
+                else:
+                    bucket = fpath.parts[root_parts]
+                folder_bytes[bucket] = folder_bytes.get(bucket, 0) + size
+                largest.append((size, str(fpath)))
+            if truncated:
+                break
+
+        largest.sort(key=lambda item: item[0], reverse=True)
+        top_folders = [
+            {"name": k, "bytes": v, "mb": round(v / (1024 * 1024), 2)}
+            for k, v in sorted(folder_bytes.items(), key=lambda kv: kv[1], reverse=True)[:top_cap]
+        ]
+        top_extensions = [
+            {"extension": k, "bytes": v, "mb": round(v / (1024 * 1024), 2)}
+            for k, v in sorted(ext_bytes.items(), key=lambda kv: kv[1], reverse=True)[:top_cap]
+        ]
+        top_files = [
+            {"path": p, "bytes": s, "mb": round(s / (1024 * 1024), 2)}
+            for s, p in largest[:top_cap]
+        ]
+        return {
+            "directory": str(target),
+            "scanned_files": scanned_files,
+            "skipped_entries": skipped,
+            "truncated": truncated,
+            "total_bytes": total_bytes,
+            "total_mb": round(total_bytes / (1024 * 1024), 2),
+            "top_folders": top_folders,
+            "top_extensions": top_extensions,
+            "largest_files": top_files,
+        }
+
+    def find_duplicate_files(
+        self,
+        directory: str = ".",
+        min_bytes: int = 1024,
+        max_groups: int = 25,
+        max_files: int = 25000,
+    ) -> dict[str, Any]:
+        """Find exact duplicate files safely using size grouping -> partial SHA-256 -> full SHA-256."""
+        import hashlib
+
+        target = self.resolve_safe_path(directory)
+        if not target.is_dir():
+            raise ValueError(f"Directory does not exist: '{target}'.")
+        min_sz = max(1, int(min_bytes))
+        group_cap = max(1, min(100, int(max_groups)))
+        file_cap = max(100, min(100000, int(max_files)))
+        chunk_sz = 65536
+
+        def _partial_hash(path: Path, size: int) -> str:
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                h.update(fh.read(chunk_sz))
+                if size > chunk_sz * 2:
+                    fh.seek(max(0, size - chunk_sz))
+                    h.update(fh.read(chunk_sz))
+            return h.hexdigest()
+
+        def _full_hash(path: Path) -> str:
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                while True:
+                    block = fh.read(262144)
+                    if not block:
+                        break
+                    h.update(block)
+            return h.hexdigest()
+
+        by_size: dict[int, list[Path]] = {}
+        scanned = 0
+        truncated = False
+        for cur_root, dirs, files in os.walk(target, topdown=True):
+            cur_path = Path(cur_root)
+            dirs[:] = [
+                d for d in dirs
+                if d.lower() not in {".git", ".venv", "__pycache__", "node_modules"}
+                and self._is_accessible_entry(cur_path / d)
+            ]
+            for fname in files:
+                if scanned >= file_cap:
+                    truncated = True
+                    break
+                fpath = cur_path / fname
+                try:
+                    if not self._is_accessible_entry(fpath) or fpath.is_symlink():
+                        continue
+                    size = int(fpath.stat().st_size)
+                except OSError:
+                    continue
+                scanned += 1
+                if size >= min_sz:
+                    by_size.setdefault(size, []).append(fpath)
+            if truncated:
+                break
+
+        groups: list[dict[str, Any]] = []
+        wasted_bytes = 0
+        for size, paths in sorted(by_size.items(), key=lambda kv: kv[0], reverse=True):
+            if len(paths) < 2:
+                continue
+            by_partial: dict[str, list[Path]] = {}
+            for p in paths:
+                try:
+                    ph = _partial_hash(p, size)
+                except OSError:
+                    continue
+                by_partial.setdefault(ph, []).append(p)
+            for p_paths in by_partial.values():
+                if len(p_paths) < 2:
+                    continue
+                by_full: dict[str, list[Path]] = {}
+                for p in p_paths:
+                    try:
+                        fh = _full_hash(p)
+                    except OSError:
+                        continue
+                    by_full.setdefault(fh, []).append(p)
+                for digest, dup_paths in by_full.items():
+                    if len(dup_paths) < 2:
+                        continue
+                    reclaim = size * (len(dup_paths) - 1)
+                    wasted_bytes += reclaim
+                    groups.append({
+                        "sha256": digest[:16],
+                        "size_bytes": size,
+                        "size_mb": round(size / (1024 * 1024), 2),
+                        "reclaimable_bytes": reclaim,
+                        "reclaimable_mb": round(reclaim / (1024 * 1024), 2),
+                        "files": [str(p) for p in sorted(dup_paths)],
+                    })
+
+        groups.sort(key=lambda g: g["reclaimable_bytes"], reverse=True)
+        return {
+            "directory": str(target),
+            "scanned_files": scanned,
+            "truncated": truncated,
+            "duplicate_group_count": len(groups),
+            "total_reclaimable_bytes": wasted_bytes,
+            "total_reclaimable_mb": round(wasted_bytes / (1024 * 1024), 2),
+            "groups": groups[:group_cap],
+        }

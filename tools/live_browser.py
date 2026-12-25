@@ -1,9 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
 import requests
 
-from core.safety import redact_secrets
+from core.safety import ApprovalRequiredError, is_tool_approved, redact_secrets
 from tools.browser_tools import quarantine_web_text, validate_public_url
 
 
@@ -26,15 +27,68 @@ class PlaywrightBrowserDriver:
         headless: bool = False,
         cdp_url: str = "",
         persistent_profile: bool = True,
+        dns_resolver: Callable[[str], list[str]] | None = None,
     ):
         self.headless = headless
         self.cdp_url = (cdp_url or "").strip()
         self.persistent_profile = persistent_profile
+        self._dns_resolver = dns_resolver
+        # Pin sync_playwright onto one dedicated thread so FastAPI worker threads never break greenlet affinity.
+        self._pw_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="brady-pw")
         self._pw = None
         self._browser = None
         self._context = None
         self._page = None
         self._attached_cdp = False
+
+    def _run_on_pw_thread(self, fn: Callable[[], Any]) -> Any:
+        return self._pw_exec.submit(fn).result(timeout=45.0)
+
+    def _install_ssrf_guard(self, page) -> None:
+        try:
+            def _guard(route):
+                req_url = str(route.request.url or "").lower()
+                if req_url.startswith(("ws://", "wss://", "file://", "ftp://")):
+                    route.abort("blockedbyclient")
+                    return
+                if req_url.startswith(("http://", "https://")):
+                    try:
+                        validate_public_url(route.request.url, dns_resolver=self._dns_resolver)
+                    except (PermissionError, ValueError):
+                        route.abort("blockedbyclient")
+                        return
+                route.continue_()
+
+            page.route("**/*", _guard)
+        except Exception:
+            pass
+
+    def _install_context_guards(self, ctx) -> None:
+        try:
+            for p in list(getattr(ctx, "pages", None) or []):
+                if not p.is_closed():
+                    self._install_ssrf_guard(p)
+            ctx.on("page", lambda new_p: self._install_ssrf_guard(new_p))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _pick_safe_page(ctx):
+        blocked = ("devtools://", "chrome://", "edge://", "brave://")
+        sensitive = ("1password", "bitwarden", "keepass", "lastpass", "bank")
+        pages = list(getattr(ctx, "pages", None) or [])
+        for p in pages:
+            try:
+                if p.is_closed():
+                    continue
+                u = (p.url or "").lower()
+                t = (p.title() or "").lower()
+                if u.startswith(blocked) or any(tok in t for tok in sensitive):
+                    continue
+                return p
+            except Exception:
+                continue
+        return ctx.new_page()
 
     def _discover_cdp_url(self) -> str:
         if self.cdp_url:
@@ -47,9 +101,21 @@ class PlaywrightBrowserDriver:
             pass
         return ""
 
-    def _ensure_page(self):
+    def _ensure_page_unsafe(self):
         if self._page is not None:
-            return self._page
+            try:
+                if not self._page.is_closed():
+                    return self._page
+            except Exception:
+                pass
+            self._page = None
+        if self._context is not None:
+            try:
+                self._page = self._pick_safe_page(self._context)
+                self._install_ssrf_guard(self._page)
+                return self._page
+            except Exception:
+                self._context = None
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as error:
@@ -67,7 +133,9 @@ class PlaywrightBrowserDriver:
                     self._attached_cdp = True
                     ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
                     self._context = ctx
-                    self._page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    self._install_context_guards(ctx)
+                    self._page = self._pick_safe_page(ctx)
+                    self._install_ssrf_guard(self._page)
                     return self._page
                 except Exception:
                     self._attached_cdp = False
@@ -81,7 +149,8 @@ class PlaywrightBrowserDriver:
                         channel="chrome",
                         headless=False,
                     )
-                    self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                    self._page = self._pick_safe_page(self._context)
+                    self._install_ssrf_guard(self._page)
                     return self._page
                 except Exception:
                     self._context = None
@@ -91,40 +160,101 @@ class PlaywrightBrowserDriver:
             except Exception:
                 self._browser = self._pw.chromium.launch(headless=self.headless)
             self._page = self._browser.new_page()
+            self._install_ssrf_guard(self._page)
             return self._page
         except Exception:
-            self.close()
+            self._close_unsafe()
             raise
 
     def goto(self, url: str) -> dict[str, Any]:
-        page = self._ensure_page()
-        page.goto(url, wait_until="domcontentloaded", timeout=15000)
-        return {"url": page.url, "title": page.title()}
+        def _op():
+            page = self._ensure_page_unsafe()
+            page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            return {"url": page.url, "title": page.title()}
+
+        return self._run_on_pw_thread(_op)
+
+    def peek_element_label(self, selector: str) -> str:
+        def _op():
+            page = self._ensure_page_unsafe()
+            try:
+                loc = page.locator(selector).first
+                parts = loc.evaluate(
+                    """(el) => [
+                        el.getAttribute('aria-label') || '',
+                        el.getAttribute('title') || '',
+                        el.getAttribute('value') || '',
+                        el.innerText || '',
+                        el.getAttribute('name') || ''
+                    ].join(' ').trim().slice(0, 200)"""
+                )
+                return str(parts or "")
+            except Exception:
+                return ""
+
+        return self._run_on_pw_thread(_op)
 
     def click(self, selector: str) -> dict[str, Any]:
-        page = self._ensure_page()
-        page.click(selector, timeout=10000)
-        return {"url": page.url, "clicked": selector}
+        def _op():
+            page = self._ensure_page_unsafe()
+            page.click(selector, timeout=10000)
+            return {"url": page.url, "clicked": selector}
+
+        return self._run_on_pw_thread(_op)
 
     def fill(self, selector: str, text: str, press_enter: bool = False) -> dict[str, Any]:
-        page = self._ensure_page()
-        page.fill(selector, text, timeout=10000)
-        if press_enter:
-            page.press(selector, "Enter", timeout=5000)
-        return {"url": page.url, "selector": selector, "pressed_enter": press_enter}
+        def _op():
+            page = self._ensure_page_unsafe()
+            page.fill(selector, text, timeout=10000)
+            if press_enter:
+                page.press(selector, "Enter", timeout=5000)
+            return {"url": page.url, "selector": selector, "pressed_enter": press_enter}
+
+        return self._run_on_pw_thread(_op)
 
     def press_key(self, key: str) -> dict[str, Any]:
-        page = self._ensure_page()
-        page.keyboard.press(key)
-        return {"url": page.url, "key": key}
+        def _op():
+            page = self._ensure_page_unsafe()
+            page.keyboard.press(key)
+            return {"url": page.url, "key": key}
+
+        return self._run_on_pw_thread(_op)
 
     def get_page_snapshot(self) -> dict[str, Any]:
-        page = self._ensure_page()
-        text = page.inner_text("body") if page.locator("body").count() > 0 else ""
-        return {"url": page.url, "title": page.title(), "text": text}
+        def _op():
+            page = self._ensure_page_unsafe()
+            text = page.inner_text("body") if page.locator("body").count() > 0 else ""
+            interactive: list[str] = []
+            try:
+                raw_items = page.evaluate(
+                    """() => {
+                        const els = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="textbox"]'));
+                        return els.slice(0, 30).map((el, i) => {
+                            const tag = el.tagName.toLowerCase();
+                            const inputType = (el.getAttribute('type') || '').toLowerCase();
+                            const isSecret = inputType === 'password' || inputType === 'hidden';
+                            const rawVal = isSecret ? '' : (el.value || '');
+                            const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || rawVal || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+                            const id = el.id ? '#' + el.id : '';
+                            return `[${i + 1}] ${tag}${id} "${label}"`;
+                        });
+                    }"""
+                )
+                if isinstance(raw_items, list):
+                    interactive = [str(x) for x in raw_items]
+            except Exception:
+                pass
+            return {"url": page.url, "title": page.title(), "text": text, "interactive_elements": interactive}
 
-    def close(self) -> None:
+        return self._run_on_pw_thread(_op)
+
+    def _close_unsafe(self) -> None:
         try:
+            if self._page is not None:
+                try:
+                    self._page.unroute("**/*")
+                except Exception:
+                    pass
             if self._context is not None and not self._attached_cdp and self._browser is None:
                 self._context.close()
             if self._browser is not None and not self._attached_cdp:
@@ -137,6 +267,15 @@ class PlaywrightBrowserDriver:
             if self._pw is not None:
                 self._pw.stop()
                 self._pw = None
+
+    def close(self) -> None:
+        try:
+            self._run_on_pw_thread(self._close_unsafe)
+        finally:
+            try:
+                self._pw_exec.shutdown(wait=False)
+            except Exception:
+                pass
 
 
 class LiveBrowserSession:
@@ -156,7 +295,11 @@ class LiveBrowserSession:
 
     def _get_driver(self) -> LiveBrowserDriver:
         if self._driver is None:
-            self._driver = PlaywrightBrowserDriver(headless=self._headless, cdp_url=self._cdp_url)
+            self._driver = PlaywrightBrowserDriver(
+                headless=self._headless,
+                cdp_url=self._cdp_url,
+                dns_resolver=self._dns_resolver,
+            )
         return self._driver
 
     def navigate(self, url: str) -> dict[str, Any]:
@@ -174,9 +317,25 @@ class LiveBrowserSession:
     def click(self, selector: str) -> dict[str, Any]:
         if not isinstance(selector, str) or not selector.strip():
             raise ValueError("CSS selector cannot be empty.")
-        res = self._get_driver().click(selector.strip())
+        clean_sel = selector.strip()
+        from tools.uia_tools import is_sensitive_ui_label
+
+        if not is_tool_approved():
+            if is_sensitive_ui_label(clean_sel):
+                raise ApprovalRequiredError(
+                    f"Clicking sensitive browser control '{clean_sel}' requires explicit user confirmation."
+                )
+            driver = self._get_driver()
+            peek_fn = getattr(driver, "peek_element_label", None)
+            if callable(peek_fn):
+                label = str(peek_fn(clean_sel) or "").strip()
+                if is_sensitive_ui_label(label):
+                    raise ApprovalRequiredError(
+                        f"Clicking sensitive browser control '{label[:60]}' requires explicit user confirmation."
+                    )
+        res = self._get_driver().click(clean_sel)
         return {
-            "clicked": selector.strip(),
+            "clicked": clean_sel,
             "url": res.get("url", ""),
         }
 
@@ -192,14 +351,22 @@ class LiveBrowserSession:
             raise ValueError("text must be a string.")
         if len(text) > 2000:
             raise ValueError("text exceeds 2000 character safety cap.")
+        clean_sel = selector.strip()
+        if press_enter and not is_tool_approved():
+            from tools.uia_tools import is_sensitive_ui_label
+
+            if is_sensitive_ui_label(clean_sel):
+                raise ApprovalRequiredError(
+                    f"Submitting sensitive browser input '{clean_sel}' requires explicit user confirmation."
+                )
         res = self._get_driver().fill(
-            selector.strip(),
+            clean_sel,
             text,
             press_enter=bool(press_enter),
         )
         return {
             "typed": True,
-            "selector": selector.strip(),
+            "selector": clean_sel,
             "chars": len(text),
             "pressed_enter": bool(press_enter),
             "url": res.get("url", ""),
@@ -250,11 +417,15 @@ class LiveBrowserSession:
             raise ValueError("max_chars must be an integer between 100 and 20000.")
         snap = self._get_driver().get_page_snapshot()
         raw_text = redact_secrets(str(snap.get("text", "")))[:max_chars]
-        return {
+        out: dict[str, Any] = {
             "url": str(snap.get("url", "")),
             "title": redact_secrets(str(snap.get("title", ""))),
             "content": quarantine_web_text(raw_text),
         }
+        if snap.get("interactive_elements"):
+            safe_els = "\n".join(redact_secrets(str(el)) for el in snap["interactive_elements"])
+            out["interactive_elements"] = quarantine_web_text(safe_els)
+        return out
 
     def close(self) -> dict[str, Any]:
         if self._driver is not None:

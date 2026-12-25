@@ -153,6 +153,12 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_session_id
     ON messages(session_id);
 
+CREATE INDEX IF NOT EXISTS idx_messages_session_id_desc
+    ON messages(session_id, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_last_active
+    ON sessions(last_active_at DESC, id DESC);
+
 CREATE TABLE IF NOT EXISTS session_summaries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id INTEGER NOT NULL UNIQUE,
@@ -182,6 +188,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_audit_logs_tool_name
     ON audit_logs(tool_name);
 
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
+    ON audit_logs(created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_decision_created
+    ON audit_logs(decision, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS reminders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -193,6 +205,36 @@ CREATE TABLE IF NOT EXISTS reminders (
 
 CREATE INDEX IF NOT EXISTS idx_reminders_status
     ON reminders(status);
+
+CREATE INDEX IF NOT EXISTS idx_reminders_status_remind_at
+    ON reminders(status, remind_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_memories_status_cat_updated
+    ON memories(status, category, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_projects_status_updated
+    ON projects(status, updated_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_project_updates_project_id
+    ON project_updates(project_id);
+
+CREATE INDEX IF NOT EXISTS idx_relationships_person_id
+    ON relationships(person_id);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status_id
+    ON tasks(status, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_pending_memory_status_exp
+    ON pending_memory_actions(status, expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_pending_memory_memory_id
+    ON pending_memory_actions(memory_id);
+
+CREATE INDEX IF NOT EXISTS idx_interaction_type_ctx
+    ON interaction_events(event_type, context_key);
+
+CREATE INDEX IF NOT EXISTS idx_pending_prefs_lookup
+    ON pending_preferences(event_type, context_key, status, expires_at);
 
 
 -- ==========================================
@@ -227,6 +269,12 @@ CREATE TABLE IF NOT EXISTS background_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_background_jobs_status
     ON background_jobs(status);
+
+CREATE INDEX IF NOT EXISTS idx_background_jobs_created_at
+    ON background_jobs(created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_undo_logs_created_at
+    ON undo_logs(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS speaker_profiles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -34,6 +34,8 @@ class ToolRegistry:
 
     def __init__(self):
         self._tools: dict[str, ToolSpec] = {}
+        self._gemini_cache: list[types.Tool] | None = None
+        self._decl_cache: dict[str, types.FunctionDeclaration] = {}
 
     def register(
         self,
@@ -60,22 +62,33 @@ class ToolRegistry:
             risk_tier=risk_tier,
             checks_paths=checks_paths,
         )
+        self._gemini_cache = None
+        self._decl_cache.pop(name, None)
 
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
 
-    def to_gemini_tools(self) -> list[types.Tool]:
-        """Convert all registered tools into Gemini declarations."""
-        declarations = []
-        for spec in self._tools.values():
-            schema = spec.args_schema.model_json_schema()
-            kwargs: dict[str, Any] = {
-                "name": spec.name,
-                "description": spec.description,
-            }
-            if schema.get("properties"):
-                kwargs["parameters_json_schema"] = schema
+    def _build_declaration(self, spec: ToolSpec) -> types.FunctionDeclaration:
+        cached = self._decl_cache.get(spec.name)
+        if cached is not None:
+            return cached
+        schema = spec.args_schema.model_json_schema()
+        kwargs: dict[str, Any] = {
+            "name": spec.name,
+            "description": spec.description,
+        }
+        if schema.get("properties"):
+            kwargs["parameters_json_schema"] = schema
+        decl = types.FunctionDeclaration(**kwargs)
+        self._decl_cache[spec.name] = decl
+        return decl
 
-            declarations.append(types.FunctionDeclaration(**kwargs))
-
-        return [types.Tool(function_declarations=declarations)] if declarations else []
+    def to_gemini_tools(self, subset_names: set[str] | None = None) -> list[types.Tool]:
+        """Convert registered tools (optionally filtered by name set) into cached Gemini declarations."""
+        if subset_names is None:
+            if self._gemini_cache is None:
+                decls = [self._build_declaration(spec) for spec in self._tools.values()]
+                self._gemini_cache = [types.Tool(function_declarations=decls)] if decls else []
+            return list(self._gemini_cache)
+        decls = [self._build_declaration(spec) for name, spec in self._tools.items() if name in subset_names]
+        return [types.Tool(function_declarations=decls)] if decls else []

@@ -29,9 +29,10 @@ class GeminiClient:
         api_key: str | None = None,
         model: str | None = None,
         fallback_models: tuple[str, ...] | list[str] | None = None,
-        max_attempts: int = 3,
+        max_attempts: int = 2,
         retry_wait: Any | None = None,
         timeout_seconds: float | None = None,
+        vision_timeout_seconds: float = 18.0,
     ):
         self.api_key = settings.gemini_api_key if api_key is None else api_key
         self.model = (settings.default_model if model is None else model).strip()
@@ -39,13 +40,14 @@ class GeminiClient:
         self.fallback_models: tuple[str, ...] = tuple(str(m).strip() for m in raw_fallbacks if str(m).strip())
         self.max_attempts = max_attempts
         self.retry_wait = (
-            wait_exponential(multiplier=0.4, min=0.4, max=2.5)
+            wait_exponential(multiplier=0.35, min=0.35, max=2.0)
             if retry_wait is None
             else retry_wait
         )
         self.timeout_seconds = float(
             settings.cloud_timeout_seconds if timeout_seconds is None else timeout_seconds
         )
+        self.vision_timeout_seconds = max(self.timeout_seconds, float(vision_timeout_seconds))
         self.last_used_model: str = self.model
         self._client: genai.Client | None = None
 
@@ -152,8 +154,16 @@ class GeminiClient:
                     contents=contents,
                     config=config,
                 )
+                it = iter(stream)
+                first_chunk = next(it, None)
                 self.last_used_model = cand_model
-                return stream
+
+                def _gen(first=first_chunk, rest=it):
+                    if first is not None:
+                        yield first
+                    yield from rest
+
+                return _gen()
             except Exception as exc:
                 last_error = exc
                 if not _is_fallback_worthy_error(exc) or idx == len(candidates) - 1:

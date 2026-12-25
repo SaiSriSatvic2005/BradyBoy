@@ -2,6 +2,7 @@
 import sqlite3
 
 from memory.database import get_connection
+from memory.fts_memory import remove_memory_fts, sync_memory_fts
 from memory.memory_policy import decide_memory_action
 
 
@@ -155,10 +156,16 @@ def save_memory_with_cursor(
         VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
     """, (category, content, source, confidence, memory_key))
 
+    new_id = cursor.lastrowid
+    try:
+        sync_memory_fts(cursor.connection, int(new_id))
+    except sqlite3.Error:
+        pass
+
     return {
         "success": True,
         "duplicate": False,
-        "memory_id": cursor.lastrowid,
+        "memory_id": new_id,
         "message": "Memory saved successfully!"
     }
 
@@ -276,6 +283,10 @@ def update_memory(memory_id, new_content):
                 "message": "Active memory not found."
             }
 
+        try:
+            sync_memory_fts(connection, int(memory_id))
+        except sqlite3.Error:
+            pass
         connection.commit()
 
         return {
@@ -319,6 +330,7 @@ def delete_memory(memory_id):
                 "message": "Memory not found."
             }
 
+        remove_memory_fts(connection, int(memory_id))
         connection.commit()
 
         return {

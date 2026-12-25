@@ -1,8 +1,9 @@
-# Run this script once as Administrator to allow Android phone connections to Brady Core on TCP 8765
-# across both Private (Home Wi-Fi) and Public (Phone Hotspot) networks.
+# Run this script once as Administrator to allow Android phone connections to Brady Core
+# over your private LAN / Tailscale network (blocks unsolicited Public Wi-Fi internet access!).
 
 $ErrorActionPreference = "Stop"
-$RuleName = "Brady Core API (TCP 8765)"
+$Port = if ($env:BRADY_API_PORT) { [int]$env:BRADY_API_PORT } else { 8765 }
+$RuleName = "Brady Core API (TCP $Port)"
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
@@ -13,23 +14,25 @@ if (-not $isAdmin) {
 }
 
 Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+Get-NetFirewallRule -DisplayName "Brady Core API (TCP 8765)" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 New-NetFirewallRule `
     -DisplayName $RuleName `
     -Direction Inbound `
     -Protocol TCP `
-    -LocalPort 8765 `
+    -LocalPort $Port `
+    -RemoteAddress @("LocalSubnet", "100.64.0.0/10") `
     -Action Allow `
-    -Profile Any | Out-Null
+    -Profile Private, Domain | Out-Null
 
-Write-Host "SUCCESS: Windows Firewall now allows inbound TCP 8765 on ALL profiles (Private, Public, Domain)." -ForegroundColor Green
+Write-Host "SUCCESS: Windows Firewall allows inbound TCP $Port ONLY from LocalSubnet and Tailscale (100.64.0.0/10) on Private/Domain profiles." -ForegroundColor Green
 Write-Host ""
 Write-Host "Enter one of these URLs in your Brady Android APK (Settings gear icon):" -ForegroundColor Cyan
 $ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-    Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.|192\.168\.56\.)' -and $_.InterfaceAlias -notmatch 'vEthernet|Loopback|VirtualBox|Bluetooth|Ethernet 3' } |
+    Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.|192\.168\.56\.)' -and $_.InterfaceAlias -notmatch 'vEthernet|Loopback|VirtualBox|Bluetooth' } |
     Sort-Object @{Expression={ if ($_.IPAddress -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.') { 0 } else { 1 } }}, IPAddress
 foreach ($entry in $ips) {
     $tag = if ($entry.IPAddress -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.') { "TAILSCALE PERMANENT" } else { $entry.InterfaceAlias }
-    Write-Host "  - http://$($entry.IPAddress):8765  ($tag)" -ForegroundColor Yellow
+    Write-Host "  - http://$($entry.IPAddress):$Port  ($tag)" -ForegroundColor Yellow
 }
 Write-Host ""
 if (-not (Get-Command tailscale -ErrorAction SilentlyContinue)) {

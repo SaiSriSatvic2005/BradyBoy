@@ -74,6 +74,20 @@ FORBIDDEN_APP_NAMES = {
     "rd",
     "runas",
     "runas.exe",
+    "cmd",
+    "cmd.exe",
+    "wscript",
+    "wscript.exe",
+    "cscript",
+    "cscript.exe",
+    "mshta",
+    "mshta.exe",
+    "rundll32",
+    "rundll32.exe",
+    "certutil",
+    "certutil.exe",
+    "bitsadmin",
+    "bitsadmin.exe",
     "powershell_hack",
 }
 
@@ -112,7 +126,9 @@ _COMMON_APP_SUBPATHS: dict[str, tuple[str, ...]] = {
 
 POWER_ACTIONS = {"lock", "sleep", "shutdown", "restart", "cancel_shutdown"}
 _UNSAFE_APP_CHARS = re.compile(r"[;&|><`\r\n$]|\.\.")
-_START_APPS_CACHE: dict[str, str] | None = None
+_START_APPS_CACHE: tuple[float, dict[str, str]] | None = None
+_START_MENU_CACHE: tuple[float, list[tuple[str, Path]]] | None = None
+_APP_DISCOVERY_TTL_SECONDS = 600.0
 
 
 def _normalize_app_token(name: str) -> str:
@@ -163,10 +179,16 @@ def _lookup_common_install_dirs(candidates: tuple[str, ...]) -> str | None:
     return None
 
 
-def _iter_start_menu_shortcuts() -> list[tuple[str, Path]]:
-    """Collect Start Menu .lnk shortcuts on Windows for general installed app launch."""
+def _iter_start_menu_shortcuts(refresh: bool = False) -> list[tuple[str, Path]]:
+    """Collect Start Menu .lnk shortcuts on Windows with a 10-minute TTL cache."""
+    import time
+
+    global _START_MENU_CACHE
     if sys.platform != "win32":
         return []
+    now = time.monotonic()
+    if _START_MENU_CACHE is not None and not refresh and (now - _START_MENU_CACHE[0]) < _APP_DISCOVERY_TTL_SECONDS:
+        return _START_MENU_CACHE[1]
     dirs = [
         Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
         for base in (os.environ.get("ProgramData", ""), os.environ.get("AppData", ""))
@@ -178,6 +200,8 @@ def _iter_start_menu_shortcuts() -> list[tuple[str, Path]]:
             continue
         for lnk in root.rglob("*.lnk"):
             entries.append((_normalize_app_token(lnk.stem), lnk))
+    if entries:
+        _START_MENU_CACHE = (now, entries)
     return entries
 
 
@@ -196,13 +220,17 @@ def _lookup_start_menu_shortcut(query: str) -> Path | None:
 
 
 def _get_start_apps_map(refresh: bool = False) -> dict[str, str]:
-    """Lazily query Windows UWP/Store StartApps once via PowerShell Get-StartApps."""
+    """Lazily query Windows UWP/Store StartApps with a 10-min TTL (never caches empty failures)."""
+    import time
+
     global _START_APPS_CACHE
     if sys.platform != "win32":
         return {}
-    if _START_APPS_CACHE is not None and not refresh:
-        return _START_APPS_CACHE
+    now = time.monotonic()
+    if _START_APPS_CACHE is not None and not refresh and (now - _START_APPS_CACHE[0]) < _APP_DISCOVERY_TTL_SECONDS:
+        return _START_APPS_CACHE[1]
     try:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         res = subprocess.run(
             ["powershell", "-NoProfile", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
             shell=False,
@@ -211,10 +239,10 @@ def _get_start_apps_map(refresh: bool = False) -> dict[str, str]:
             encoding="utf-8",
             errors="replace",
             timeout=8,
+            creationflags=creation_flags,
         )
         if res.returncode != 0 or not res.stdout.strip():
-            _START_APPS_CACHE = {}
-            return _START_APPS_CACHE
+            return _START_APPS_CACHE[1] if _START_APPS_CACHE is not None else {}
         data = json.loads(res.stdout)
         if isinstance(data, dict):
             data = [data]
@@ -224,10 +252,11 @@ def _get_start_apps_map(refresh: bool = False) -> dict[str, str]:
             appid = str(item.get("AppID") or "").strip()
             if name and appid:
                 mapping[_normalize_app_token(name)] = appid
-        _START_APPS_CACHE = mapping
+        if mapping:
+            _START_APPS_CACHE = (now, mapping)
+        return mapping
     except Exception:
-        _START_APPS_CACHE = {}
-    return _START_APPS_CACHE
+        return _START_APPS_CACHE[1] if _START_APPS_CACHE is not None else {}
 
 
 def _lookup_uwp_aumid(query: str) -> str | None:
@@ -276,12 +305,10 @@ def _default_power_runner(action: str, delay_seconds: int) -> dict[str, Any]:
 
     if action == "sleep":
         try:
-            subprocess.Popen(
-                ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-                shell=False,
-            )
-            return {"executed": True, "action": "sleep", "detail": "Sleep requested."}
-        except OSError as error:
+            # False = sleep (not hibernate), False = allow apps veto, False = enable wake events
+            ok = bool(ctypes.windll.powrprof.SetSuspendState(False, False, False))
+            return {"executed": ok, "action": "sleep", "detail": "Sleep requested."}
+        except Exception as error:
             return {"executed": False, "action": "sleep", "detail": str(error)}
 
     if action == "shutdown":
@@ -357,7 +384,9 @@ def _run_git(project_dir: Path, args: list[str]) -> tuple[bool, str]:
 _SITE_URL_ALIASES: dict[str, str] = {
     "gmail": "https://mail.google.com",
     "mail": "https://mail.google.com",
+    "google mail": "https://mail.google.com",
     "youtube": "https://www.youtube.com",
+    "yt": "https://www.youtube.com",
     "google": "https://www.google.com",
     "github": "https://github.com",
     "chatgpt": "https://chatgpt.com",
@@ -365,9 +394,23 @@ _SITE_URL_ALIASES: dict[str, str] = {
     "x": "https://x.com",
     "twitter": "https://x.com",
     "whatsapp": "https://web.whatsapp.com",
+    "wa": "https://web.whatsapp.com",
+    "instagram": "https://www.instagram.com",
+    "insta": "https://www.instagram.com",
+    "ig": "https://www.instagram.com",
     "linkedin": "https://www.linkedin.com",
     "drive": "https://drive.google.com",
+    "google drive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "google docs": "https://docs.google.com",
+    "sheets": "https://sheets.google.com",
+    "google sheets": "https://sheets.google.com",
+    "maps": "https://maps.google.com",
+    "google maps": "https://maps.google.com",
+    "meet": "https://meet.google.com",
+    "google meet": "https://meet.google.com",
     "calendar": "https://calendar.google.com",
+    "google calendar": "https://calendar.google.com",
 }
 
 
@@ -401,6 +444,7 @@ class SystemToolkit:
         self.launcher = launcher or _default_popen
         self.power_runner = power_runner or _default_power_runner
         self.url_validator = url_validator
+        self._recent_launches: dict[str, float] = {}
 
     def get_system_info(self) -> dict[str, Any]:
         disk_target = next(
@@ -408,27 +452,46 @@ class SystemToolkit:
             Path.cwd(),
         )
         usage = shutil.disk_usage(disk_target)
-        return {
+        info: dict[str, Any] = {
             "time": datetime.now().strftime("%I:%M:%S %p"),
             "os": f"{platform.system()} {platform.release()}",
             "python_version": platform.python_version(),
             "allowed_roots": [str(r) for r in self.file_toolkit.allowed_roots],
             "free_disk_gb": round(usage.free / (1024**3), 2),
         }
+        try:
+            import psutil
+
+            vm = psutil.virtual_memory()
+            info["ram_used_pct"] = round(float(vm.percent), 1)
+            info["ram_free_gb"] = round(vm.available / (1024**3), 2)
+            info["cpu_pct"] = round(float(psutil.cpu_percent(interval=None)), 1)
+            bat = psutil.sensors_battery()
+            if bat is not None:
+                info["battery_pct"] = round(float(bat.percent), 1)
+                info["power_plugged"] = bool(bat.power_plugged)
+        except Exception:
+            pass
+        return info
 
     def inspect_project_status(self, directory: str = ".") -> dict[str, Any]:
         target = self.file_toolkit.resolve_safe_path(directory)
         if not target.is_dir():
             raise NotADirectoryError(f"Not a directory: '{target}'.")
 
-        is_git, branch = _run_git(target, ["branch", "--show-current"])
+        ok_status, status_out = _run_git(target, ["status", "--porcelain=v2", "--branch"])
+        is_git = ok_status
+        branch: str | None = None
         changed_files: list[str] = []
         recent_commits: list[str] = []
 
         if is_git:
-            ok_status, status_out = _run_git(target, ["status", "--short"])
-            if ok_status and status_out:
-                changed_files = status_out.splitlines()[:30]
+            for line in status_out.splitlines():
+                if line.startswith("# branch.head "):
+                    b = line.removeprefix("# branch.head ").strip()
+                    branch = None if b == "(detached)" else b
+                elif not line.startswith("#") and len(changed_files) < 30:
+                    changed_files.append(line)
             ok_log, log_out = _run_git(target, ["log", "-n", "5", "--oneline"])
             if ok_log and log_out:
                 recent_commits = log_out.splitlines()
@@ -437,7 +500,7 @@ class SystemToolkit:
             "directory": str(target),
             "project_types": _detect_project_types(target),
             "is_git_repo": is_git,
-            "git_branch": branch or None,
+            "git_branch": branch,
             "changed_files": changed_files,
             "recent_commits": recent_commits,
         }
@@ -520,7 +583,7 @@ class SystemToolkit:
             raise ValueError("Application name is required.")
 
         raw = app_name.strip()
-        if _UNSAFE_APP_CHARS.search(raw):
+        if _UNSAFE_APP_CHARS.search(raw) or any(ch in raw for ch in ("\\", "/", ":")):
             raise PermissionError(f"Application '{app_name}' contains forbidden characters.")
 
         key = raw.lower()
@@ -543,6 +606,40 @@ class SystemToolkit:
                 safe_target = self.file_toolkit.resolve_safe_path(clean_target)
                 resolved_target = str(safe_target)
 
+        alias_map = {
+            "vs code": "vscode",
+            "visual studio code": "vscode",
+            "google chrome": "chrome",
+            "brave browser": "brave",
+            "microsoft edge": "edge",
+            "file explorer": "explorer",
+            "windows terminal": "terminal",
+            "calc": "calculator",
+            "snip": "snipping tool",
+        }
+        canonical_key = alias_map.get(key, key)
+
+        # Harness-enforced app lifecycle (only on real OS launcher so unit mocks remain deterministic):
+        # if the app is already open and no target_path was given, focus it instead of spawning duplicates!
+        if self.launcher is _default_popen and resolved_target is None and sys.platform == "win32":
+            existing = self._try_focus_existing_app(canonical_key, raw)
+            if existing is not None:
+                return existing
+            import time
+
+            now_m = time.monotonic()
+            last_t = self._recent_launches.get(canonical_key, 0.0)
+            if (now_m - last_t) < 2.5:
+                return {
+                    "launched": False,
+                    "already_open": True,
+                    "focused_existing": False,
+                    "deduped": True,
+                    "app": canonical_key,
+                    "note": f"'{raw}' was just launched moments ago — wait for its window instead of opening a duplicate.",
+                }
+            self._recent_launches[canonical_key] = now_m
+
         cmd, accepts_target = self._resolve_app_command(raw, key)
         if resolved_target is not None:
             if not accepts_target:
@@ -558,26 +655,140 @@ class SystemToolkit:
             "pid": pid,
         }
 
+    @staticmethod
+    def _try_focus_existing_app(canonical_key: str, raw_name: str) -> dict[str, Any] | None:
+        """Focus an already-running desktop app window instead of launching a duplicate instance."""
+        proc_map = {
+            "brave": ("brave.exe",),
+            "chrome": ("chrome.exe",),
+            "edge": ("msedge.exe",),
+            "firefox": ("firefox.exe",),
+            "vscode": ("code.exe",),
+            "notepad": ("notepad.exe",),
+            "paint": ("mspaint.exe",),
+            "calculator": ("calculatorapp.exe", "calc.exe"),
+            "spotify": ("spotify.exe",),
+            "discord": ("discord.exe",),
+            "whatsapp": ("whatsapp.exe", "whatsapp.root.exe"),
+            "explorer": ("explorer.exe",),
+            "terminal": ("windowsterminal.exe", "wt.exe"),
+        }
+        want_procs = set(proc_map.get(canonical_key, ()))
+        if not want_procs:
+            return None
+        try:
+            from tools.window_tools import WindowToolkit
+
+            wtk = WindowToolkit()
+            for win in wtk.list_open_windows():
+                proc = str(win.get("process_name") or "").strip().lower()
+                title = str(win.get("title") or "").strip()
+                if proc == "explorer.exe" and title.lower() in {"", "program manager"}:
+                    continue
+                if proc in want_procs:
+                    hwnd = int(win["handle"])
+                    wtk.backend.focus_handle(hwnd)
+                    return {
+                        "launched": False,
+                        "already_open": True,
+                        "focused_existing": True,
+                        "app": canonical_key,
+                        "window": title,
+                        "handle": hwnd,
+                        "note": (
+                            f"'{raw_name}' is already open ('{title}'). "
+                            "Focused the existing window instead of spawning a duplicate."
+                        ),
+                    }
+        except Exception:
+            return None
+        return None
+
+    def _detect_preferred_open_browser(self) -> str | None:
+        """Return the currently active or topmost open browser key so URLs stay in ONE browser."""
+        if sys.platform != "win32":
+            return None
+        proc_to_key = {
+            "brave.exe": "brave",
+            "chrome.exe": "chrome",
+            "msedge.exe": "edge",
+            "firefox.exe": "firefox",
+        }
+        try:
+            from tools.window_tools import WindowToolkit
+
+            for win in WindowToolkit().list_open_windows():
+                proc = str(win.get("process_name") or "").strip().lower()
+                if proc in proc_to_key:
+                    return proc_to_key[proc]
+        except Exception:
+            return None
+        return None
+
     def open_url_in_browser(self, url: str, browser: str = "default") -> dict[str, Any]:
-        """Open any validated public URL as a new tab in the requested browser (e.g. 'brave', 'chrome', 'edge', 'default')."""
+        """Open any validated public URL cleanly, keeping browser affinity and avoiding duplicate tabs."""
         from tools.browser_tools import validate_public_url
+        from urllib.parse import urlparse
 
         normalized = _normalize_web_url(url)
         validator = self.url_validator or validate_public_url
         safe_url = validator(normalized)
         clean_browser = (browser or "default").strip().lower()
-        if clean_browser in {"", "default", "system"}:
-            import webbrowser
-
-            opened = bool(webbrowser.open_new_tab(safe_url))
-            return {"launched": opened, "browser": "default", "url": safe_url, "pid": None}
-
         browser_aliases = {
             "brave browser": "brave",
             "google chrome": "chrome",
             "microsoft edge": "edge",
         }
         b_key = browser_aliases.get(clean_browser, clean_browser)
+
+        # Keep browser affinity when running on the real OS launcher (avoid random Edge/Chrome/Brave hopping!)
+        if self.launcher is _default_popen and b_key in {"", "default", "system"}:
+            inferred = self._detect_preferred_open_browser()
+            if inferred:
+                b_key = inferred
+
+        # Reuse existing tab when the same host is already open (only on real launcher so unit tests stay deterministic)
+        if self.launcher is _default_popen and sys.platform == "win32":
+            host = (urlparse(safe_url).hostname or "").lower().removeprefix("www.")
+            host_label = host.split(".")[0] if host else ""
+            try:
+                import time
+
+                now_m = time.monotonic()
+                url_key = f"url:{safe_url.lower().rstrip('/')}"
+                if (now_m - self._recent_launches.get(url_key, 0.0)) < 2.5:
+                    return {
+                        "launched": False,
+                        "already_open": True,
+                        "deduped": True,
+                        "browser": b_key,
+                        "url": safe_url,
+                    }
+                if host_label and len(host_label) >= 3:
+                    from tools.browser_tabs import BrowserTabToolkit
+
+                    bt = BrowserTabToolkit()
+                    existing_tab = bt.find_existing_tab_for_url(safe_url)
+                    if existing_tab is not None:
+                        bt.switch_tab(host_label, browser=b_key if b_key in {"brave", "chrome", "edge", "firefox"} else "")
+                        return {
+                            "launched": False,
+                            "already_open": True,
+                            "switched_existing_tab": True,
+                            "browser": b_key,
+                            "url": safe_url,
+                            "tab_title": existing_tab.get("title", ""),
+                        }
+                self._recent_launches[url_key] = now_m
+            except Exception:
+                pass
+
+        if b_key in {"", "default", "system"}:
+            import webbrowser
+
+            opened = bool(webbrowser.open_new_tab(safe_url))
+            return {"launched": opened, "browser": "default", "url": safe_url, "pid": None}
+
         if b_key not in {"brave", "chrome", "edge", "firefox"}:
             raise ValueError(
                 f"Unsupported browser '{browser}'. Choose one of: brave, chrome, edge, firefox, default."
@@ -614,3 +825,133 @@ class SystemToolkit:
             "stop_listening": clean in {"sleep", "stop", "mute"},
             "detail": f"Brady voice assistant set to '{clean}' mode.",
         }
+
+    @staticmethod
+    def _get_audio_endpoint():
+        """Return Windows Core Audio IAudioEndpointVolume COM pointer via comtypes (no pycaw needed)."""
+        if sys.platform != "win32":
+            raise OSError("Windows volume control is only supported on Windows.")
+        import comtypes
+        from ctypes import POINTER, c_float, c_int, c_uint, c_void_p
+        from comtypes import COMMETHOD, GUID, HRESULT, IUnknown
+
+        CLSID_MMDeviceEnumerator = GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+        IID_IAudioEndpointVolume = GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+
+        class IAudioEndpointVolume(IUnknown):
+            _iid_ = IID_IAudioEndpointVolume
+            _methods_ = [
+                COMMETHOD([], HRESULT, "RegisterControlChangeNotify", (["in"], c_void_p, "pNotify")),
+                COMMETHOD([], HRESULT, "UnregisterControlChangeNotify", (["in"], c_void_p, "pNotify")),
+                COMMETHOD([], HRESULT, "GetChannelCount", (["out"], POINTER(c_uint), "pnChannelCount")),
+                COMMETHOD([], HRESULT, "SetMasterVolumeLevel", (["in"], c_float, "fLevelDB"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "SetMasterVolumeLevelScalar", (["in"], c_float, "fLevel"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "GetMasterVolumeLevel", (["out"], POINTER(c_float), "pfLevelDB")),
+                COMMETHOD([], HRESULT, "GetMasterVolumeLevelScalar", (["out"], POINTER(c_float), "pfLevel")),
+                COMMETHOD([], HRESULT, "SetChannelVolumeLevel", (["in"], c_uint, "nChannel"), (["in"], c_float, "fLevelDB"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "SetChannelVolumeLevelScalar", (["in"], c_uint, "nChannel"), (["in"], c_float, "fLevel"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "GetChannelVolumeLevel", (["in"], c_uint, "nChannel"), (["out"], POINTER(c_float), "pfLevelDB")),
+                COMMETHOD([], HRESULT, "GetChannelVolumeLevelScalar", (["in"], c_uint, "nChannel"), (["out"], POINTER(c_float), "pfLevel")),
+                COMMETHOD([], HRESULT, "SetMute", (["in"], c_int, "bMute"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], HRESULT, "GetMute", (["out"], POINTER(c_int), "pbMute")),
+            ]
+
+        class IMMDevice(IUnknown):
+            _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+            _methods_ = [
+                COMMETHOD([], HRESULT, "Activate", (["in"], POINTER(GUID), "iid"), (["in"], ctypes.c_ulong, "dwClsCtx"), (["in"], c_void_p, "pActivationParams"), (["out"], POINTER(POINTER(IUnknown)), "ppInterface")),
+            ]
+
+        class IMMDeviceEnumerator(IUnknown):
+            _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+            _methods_ = [
+                COMMETHOD([], HRESULT, "EnumAudioEndpoints", (["in"], c_int, "dataFlow"), (["in"], ctypes.c_ulong, "dwStateMask"), (["out"], POINTER(c_void_p), "ppDevices")),
+                COMMETHOD([], HRESULT, "GetDefaultAudioEndpoint", (["in"], c_int, "dataFlow"), (["in"], c_int, "role"), (["out"], POINTER(POINTER(IMMDevice)), "ppEndpoint")),
+            ]
+
+        try:
+            comtypes.CoInitialize()
+        except Exception:
+            pass
+        enumerator = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
+        device = enumerator.GetDefaultAudioEndpoint(0, 1)  # eRender, eMultimedia
+        iface = device.Activate(ctypes.byref(IID_IAudioEndpointVolume), comtypes.CLSCTX_ALL, None)
+        return iface.QueryInterface(IAudioEndpointVolume)
+
+    def get_volume(self) -> dict[str, Any]:
+        """Get current Windows master output volume percentage and mute state."""
+        ep = self._get_audio_endpoint()
+        level = int(round(float(ep.GetMasterVolumeLevelScalar()) * 100.0))
+        muted = bool(ep.GetMute())
+        return {"volume_percent": max(0, min(100, level)), "muted": muted}
+
+    def set_volume(self, level: int) -> dict[str, Any]:
+        """Set Windows master output volume directly (0-100%) without opening Settings."""
+        if isinstance(level, bool) or not isinstance(level, int) or not (0 <= level <= 100):
+            raise ValueError("level must be an integer between 0 and 100.")
+        ep = self._get_audio_endpoint()
+        ep.SetMasterVolumeLevelScalar(float(level) / 100.0, None)
+        if level > 0:
+            try:
+                ep.SetMute(0, None)
+            except Exception:
+                pass
+        return {"volume_percent": level, "muted": bool(ep.GetMute()), "updated": True}
+
+    def set_mute(self, muted: bool) -> dict[str, Any]:
+        """Mute or unmute Windows master audio output directly."""
+        if not isinstance(muted, bool):
+            raise ValueError("muted must be a boolean.")
+        ep = self._get_audio_endpoint()
+        ep.SetMute(1 if muted else 0, None)
+        return {"muted": bool(ep.GetMute()), "updated": True}
+
+    def get_brightness(self) -> dict[str, Any]:
+        """Get current Windows laptop display brightness percentage (0-100%)."""
+        if sys.platform != "win32":
+            raise OSError("Windows brightness control is only supported on Windows.")
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1).CurrentBrightness",
+            ],
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=creation_flags,
+        )
+        raw = (res.stdout or "").strip()
+        if res.returncode != 0 or not raw.isdigit():
+            raise RuntimeError("Could not read display brightness (external monitors may not support WMI brightness).")
+        return {"brightness_percent": max(0, min(100, int(raw)))}
+
+    def set_brightness(self, level: int) -> dict[str, Any]:
+        """Set Windows laptop display brightness directly (0-100%) without opening Settings."""
+        if isinstance(level, bool) or not isinstance(level, int) or not (0 <= level <= 100):
+            raise ValueError("level must be an integer between 0 and 100.")
+        if sys.platform != "win32":
+            raise OSError("Windows brightness control is only supported on Windows.")
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = (
+            "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1; "
+            f"if (-not $m) {{ exit 2 }}; Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={int(level)}}} | Out-Null"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", cmd],
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            creationflags=creation_flags,
+        )
+        if res.returncode != 0:
+            raise RuntimeError("Could not set display brightness (external monitors may not support WMI brightness).")
+        return {"brightness_percent": level, "updated": True}

@@ -137,15 +137,29 @@ class BradyApiClient {
     return data['pending_approval'] as Map<String, dynamic>?;
   }
 
-  Future<BradyTurnResponse> resolveToolApproval(bool approved) async {
+  Future<BradyTurnResponse> resolveToolApproval(bool approved, {String? approvalId}) async {
     final resp = await _http
         .post(
           _uri('/approvals/tool'),
           headers: _headers,
-          body: jsonEncode({'approved': approved}),
+          body: jsonEncode({
+            'approved': approved,
+            if (approvalId != null && approvalId.isNotEmpty) 'approval_id': approvalId,
+          }),
         )
         .timeout(const Duration(seconds: 90));
     return BradyTurnResponse.fromJson(_decodeJson(resp));
+  }
+
+  Future<Map<String, dynamic>> getQrPairingPayload() async {
+    final resp = await _http
+        .get(_uri('/pairing/qr_payload'), headers: _headers)
+        .timeout(const Duration(seconds: 8));
+    return _decodeJson(resp);
+  }
+
+  void dispose() {
+    _http.close();
   }
 
   Future<BradyTurnResponse> sendVoiceWav(
@@ -227,19 +241,73 @@ class BradyApiClient {
     return _decodeJson(resp);
   }
 
-  Future<Map<String, dynamic>> saveSetupConfig({required String geminiApiKey}) async {
+  Future<Map<String, dynamic>> saveSetupConfig({
+    required String geminiApiKey,
+    String? comfortPreset,
+    bool? onboardingCompleted,
+  }) async {
     final resp = await _http
         .post(
           _uri('/setup/config'),
           headers: _headers,
-          body: jsonEncode({'gemini_api_key': geminiApiKey.trim()}),
+          body: jsonEncode({
+            'gemini_api_key': geminiApiKey.trim(),
+            if (comfortPreset != null) 'comfort_preset': comfortPreset,
+            if (onboardingCompleted != null) 'onboarding_completed': onboardingCompleted,
+          }),
         )
         .timeout(const Duration(seconds: 10));
     return _decodeJson(resp);
   }
 
+  Future<Map<String, dynamic>> saveComfortPreferences({
+    required String comfortPreset,
+    bool? onboardingCompleted,
+  }) async {
+    final resp = await _http
+        .post(
+          _uri('/setup/preferences'),
+          headers: _headers,
+          body: jsonEncode({
+            'comfort_preset': comfortPreset,
+            if (onboardingCompleted != null) 'onboarding_completed': onboardingCompleted,
+          }),
+        )
+        .timeout(const Duration(seconds: 10));
+    return _decodeJson(resp);
+  }
+
+  Future<List<dynamic>> getChatHistory({int limit = 16}) async {
+    final resp = await _http
+        .get(_uri('/chat/history?limit=$limit'), headers: _headers)
+        .timeout(const Duration(seconds: 10));
+    return (_decodeJson(resp)['messages'] as List<dynamic>?) ?? const [];
+  }
+
+  Future<Map<String, dynamic>> undoFileAction(int undoId) async {
+    final resp = await _http
+        .post(_uri('/undo/$undoId'), headers: _headers)
+        .timeout(const Duration(seconds: 20));
+    return _decodeJson(resp);
+  }
+
+  Future<String?> issueWsTicket() async {
+    try {
+      final resp = await _http
+          .post(_uri('/auth/ws_ticket'), headers: _headers)
+          .timeout(const Duration(seconds: 5));
+      if (resp.statusCode == 200) {
+        final data = _decodeJson(resp);
+        final ticket = (data['ticket'] ?? '').toString().trim();
+        return ticket.isNotEmpty ? ticket : null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   Future<Map<String, dynamic>> updateVoiceSettings({
     bool? speakReplies,
+    String? voiceReplyMode,
     bool? wakeWordEnabled,
     String? ttsVoice,
     String? sttModel,
@@ -258,6 +326,7 @@ class BradyApiClient {
           headers: _headers,
           body: jsonEncode({
             if (speakReplies != null) 'speak_replies': speakReplies,
+            if (voiceReplyMode != null) 'voice_reply_mode': voiceReplyMode,
             if (wakeWordEnabled != null) 'wake_word_enabled': wakeWordEnabled,
             if (ttsVoice != null) 'tts_voice': ttsVoice,
             if (sttModel != null) 'stt_model': sttModel,
@@ -329,14 +398,128 @@ class BradyApiClient {
     return (_decodeJson(resp)['jobs'] as List<dynamic>?) ?? const [];
   }
 
-  Future<List<dynamic>> listMemories() async {
-    final resp = await _http.get(_uri('/memories'), headers: _headers).timeout(const Duration(seconds: 15));
+  Future<List<dynamic>> listMemories({String? keyword}) async {
+    final q = (keyword != null && keyword.trim().isNotEmpty)
+        ? '?keyword=${Uri.encodeQueryComponent(keyword.trim())}'
+        : '';
+    final resp = await _http.get(_uri('/memories$q'), headers: _headers).timeout(const Duration(seconds: 15));
     return (_decodeJson(resp)['memories'] as List<dynamic>?) ?? const [];
+  }
+
+  Future<Map<String, dynamic>> createMemory({
+    required String category,
+    required String content,
+    String? memoryKey,
+  }) async {
+    final resp = await _http
+        .post(
+          _uri('/memories'),
+          headers: _headers,
+          body: jsonEncode({
+            'category': category,
+            'content': content.trim(),
+            if (memoryKey != null && memoryKey.trim().isNotEmpty) 'memory_key': memoryKey.trim(),
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> updateMemory(int memoryId, String content) async {
+    final resp = await _http
+        .put(
+          _uri('/memories/$memoryId'),
+          headers: _headers,
+          body: jsonEncode({'content': content.trim()}),
+        )
+        .timeout(const Duration(seconds: 15));
+    return _decodeJson(resp);
   }
 
   Future<void> deleteMemory(int memoryId) async {
     final resp = await _http.delete(_uri('/memories/$memoryId'), headers: _headers).timeout(const Duration(seconds: 15));
     _decodeJson(resp);
+  }
+
+  Future<Uint8List> fetchDesktopPeek({int maxWidth = 1024, int quality = 70}) async {
+    final resp = await _http
+        .get(_uri('/desktop/peek?max_width=$maxWidth&quality=$quality'), headers: _headers)
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode >= 400) {
+      throw BradyApiException(resp.statusCode, 'Desktop peek failed (${resp.statusCode})');
+    }
+    return resp.bodyBytes;
+  }
+
+  Future<Map<String, dynamic>> sendTrackpadAction({
+    required String action,
+    double? xNorm,
+    double? yNorm,
+    int dx = 0,
+    int dy = 0,
+    String? text,
+    bool pressEnter = false,
+  }) async {
+    final resp = await _http
+        .post(
+          _uri('/desktop/trackpad'),
+          headers: _headers,
+          body: jsonEncode({
+            'action': action,
+            if (xNorm != null) 'x_norm': xNorm,
+            if (yNorm != null) 'y_norm': yNorm,
+            'dx': dx,
+            'dy': dy,
+            if (text != null) 'text': text,
+            'press_enter': pressEnter,
+          }),
+        )
+        .timeout(const Duration(seconds: 12));
+    return _decodeJson(resp);
+  }
+
+  Future<List<dynamic>> listSkills({String? query}) async {
+    final q = (query != null && query.trim().isNotEmpty)
+        ? '?q=${Uri.encodeQueryComponent(query.trim())}'
+        : '';
+    final resp = await _http.get(_uri('/skills$q'), headers: _headers).timeout(const Duration(seconds: 15));
+    return (_decodeJson(resp)['skills'] as List<dynamic>?) ?? const [];
+  }
+
+  Future<Map<String, dynamic>> runSkill(dynamic skillId, {Map<String, dynamic>? params}) async {
+    final resp = await _http
+        .post(
+          _uri('/skills/$skillId/run'),
+          headers: _headers,
+          body: jsonEncode({'params': params ?? const {}}),
+        )
+        .timeout(const Duration(seconds: 60));
+    return _decodeJson(resp);
+  }
+
+  Future<void> deleteSkill(dynamic skillId) async {
+    final resp = await _http.delete(_uri('/skills/$skillId'), headers: _headers).timeout(const Duration(seconds: 15));
+    _decodeJson(resp);
+  }
+
+  Future<List<dynamic>> searchRecall({String query = '', int limit = 25}) async {
+    final q = Uri.encodeQueryComponent(query.trim());
+    final resp = await _http
+        .get(_uri('/recall/search?q=$q&limit=$limit'), headers: _headers)
+        .timeout(const Duration(seconds: 15));
+    return (_decodeJson(resp)['events'] as List<dynamic>?) ?? const [];
+  }
+
+  Future<Map<String, dynamic>> clearRecall() async {
+    final resp = await _http.delete(_uri('/recall'), headers: _headers).timeout(const Duration(seconds: 15));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> getRecentTraces({int limit = 50}) async {
+    final resp = await _http
+        .get(_uri('/traces/recent?limit=$limit'), headers: _headers)
+        .timeout(const Duration(seconds: 15));
+    return _decodeJson(resp);
   }
 
   Future<List<dynamic>> listPendingPreferences() async {
@@ -375,6 +558,53 @@ class BradyApiClient {
     return (_decodeJson(resp)['reminders'] as List<dynamic>?) ?? const [];
   }
 
+  Future<Map<String, dynamic>> listRemindersPayload() async {
+    final resp = await _http.get(_uri('/reminders'), headers: _headers).timeout(const Duration(seconds: 15));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> createReminder({
+    required String title,
+    int minutesFromNow = 15,
+  }) async {
+    final resp = await _http
+        .post(
+          _uri('/reminders'),
+          headers: _headers,
+          body: jsonEncode({
+            'title': title.trim(),
+            'minutes_from_now': minutesFromNow,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> ackReminder(int reminderId) async {
+    final resp = await _http
+        .post(_uri('/reminders/$reminderId/ack'), headers: _headers)
+        .timeout(const Duration(seconds: 15));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> ackAllReminders() async {
+    final resp = await _http
+        .post(_uri('/reminders/ack_all'), headers: _headers)
+        .timeout(const Duration(seconds: 15));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> snoozeReminder(int reminderId, {int minutes = 10}) async {
+    final resp = await _http
+        .post(
+          _uri('/reminders/$reminderId/snooze'),
+          headers: _headers,
+          body: jsonEncode({'minutes': minutes}),
+        )
+        .timeout(const Duration(seconds: 15));
+    return _decodeJson(resp);
+  }
+
   Future<void> cancelReminder(int reminderId) async {
     final resp = await _http.post(_uri('/reminders/$reminderId/cancel'), headers: _headers).timeout(const Duration(seconds: 15));
     _decodeJson(resp);
@@ -385,13 +615,108 @@ class BradyApiClient {
     return (_decodeJson(resp)['audit_logs'] as List<dynamic>?) ?? const [];
   }
 
-  WebSocketChannel connectWebSocket() {
+  Future<Map<String, dynamic>> summarizeBrowserToDocx({
+    String? url,
+    String? instruction,
+    bool openAfter = false,
+  }) async {
+    final resp = await _http
+        .post(
+          _uri('/tools/summarize_browser_to_docx'),
+          headers: _headers,
+          body: jsonEncode({
+            if (url != null && url.trim().isNotEmpty) 'url': url.trim(),
+            if (instruction != null && instruction.trim().isNotEmpty) 'instruction': instruction.trim(),
+            'open_after': openAfter,
+          }),
+        )
+        .timeout(const Duration(seconds: 90));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> explainScreen({String? question}) async {
+    final resp = await _http
+        .post(
+          _uri('/tools/explain_screen'),
+          headers: _headers,
+          body: jsonEncode({
+            if (question != null && question.trim().isNotEmpty) 'question': question.trim(),
+          }),
+        )
+        .timeout(const Duration(seconds: 45));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> openLocalFile(String path) async {
+    final resp = await _http
+        .post(
+          _uri('/tools/open_file'),
+          headers: _headers,
+          body: jsonEncode({'path': path}),
+        )
+        .timeout(const Duration(seconds: 10));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> interruptChat({String? reason}) async {
+    final resp = await _http
+        .post(
+          _uri('/chat/interrupt'),
+          headers: _headers,
+          body: jsonEncode({
+            if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+          }),
+        )
+        .timeout(const Duration(seconds: 6));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> steerChat(String instruction) async {
+    final resp = await _http
+        .post(
+          _uri('/chat/steer'),
+          headers: _headers,
+          body: jsonEncode({'instruction': instruction.trim()}),
+        )
+        .timeout(const Duration(seconds: 6));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> getWidgetSettings() async {
+    final resp = await _http
+        .get(_uri('/widget/settings'), headers: _headers)
+        .timeout(const Duration(seconds: 8));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> updateWidgetSettings(Map<String, dynamic> updates) async {
+    final resp = await _http
+        .post(
+          _uri('/widget/settings'),
+          headers: _headers,
+          body: jsonEncode(updates),
+        )
+        .timeout(const Duration(seconds: 10));
+    return _decodeJson(resp);
+  }
+
+  Future<Map<String, dynamic>> showDesktopWidget() async {
+    final resp = await _http
+        .post(_uri('/widget/show'), headers: _headers)
+        .timeout(const Duration(seconds: 10));
+    return _decodeJson(resp);
+  }
+
+  WebSocketChannel connectWebSocket({String? ticket}) {
     final httpUri = _uri('/ws/chat');
     final wsScheme = httpUri.scheme == 'https' ? 'wss' : 'ws';
     final wsUri = httpUri.replace(
       scheme: wsScheme,
       queryParameters: {
-        if (_cleanToken.isNotEmpty) 'token': _cleanToken,
+        if (ticket != null && ticket.isNotEmpty)
+          'ticket': ticket
+        else if (_cleanToken.isNotEmpty)
+          'token': _cleanToken,
       },
     );
     return WebSocketChannel.connect(wsUri);

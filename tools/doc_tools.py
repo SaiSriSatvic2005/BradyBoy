@@ -77,9 +77,9 @@ def _resolve_excel_column(
         letters = col_match.group(1).upper()
         explicit_prefix = clean.lower().startswith("col")
         idx = column_index_from_string(letters)
-        # Prevent typos like 'ID' or 'NO' on a titled sheet from silently targeting column 238/379
+        # Prevent typos like 'ID', 'NO', 'SKU', 'QTY', 'TAX' from silently mapping to far columns
         has_headers = bool(header_map)
-        if explicit_prefix or not has_headers or len(letters) == 1 or idx <= ws.max_column:
+        if explicit_prefix or len(letters) == 1 or (has_headers and idx <= ws.max_column):
             if idx <= 16384:
                 label = headers[idx - 1] if idx <= len(headers) and headers[idx - 1] else letters
                 return idx, label
@@ -287,9 +287,8 @@ class DocToolkit:
                 seed_headers: list[str] = []
                 if clean_col_headers:
                     for h in clean_col_headers:
-                        if not _COL_LETTER_RE.fullmatch(h) or len(h) > 1:
-                            if h not in seed_headers:
-                                seed_headers.append(h)
+                        if h and h not in seed_headers:
+                            seed_headers.append(h)
                 else:
                     for r in rows:
                         if isinstance(r, dict):
@@ -306,6 +305,7 @@ class DocToolkit:
             cells_written: list[dict[str, Any]] = []
 
             if has_dict_rows or clean_col_headers:
+                next_row = _find_next_empty_row(ws)
                 for row in rows:
                     if isinstance(row, dict):
                         pairs = [(k, v) for k, v in row.items()]
@@ -330,9 +330,12 @@ class DocToolkit:
                         )
                         resolved_pairs.append((col_idx, col_label, _coerce_cell_value(raw_val)))
 
-                    target_row = _find_next_empty_row(ws)
                     if resolved_pairs:
+                        target_row = next_row
+                        next_row += 1
                         row_numbers.append(target_row)
+                    else:
+                        target_row = next_row
                     for col_idx, col_label, val in resolved_pairs:
                         ws.cell(row=target_row, column=col_idx, value=val)
                         if len(cells_written) < 100:
@@ -343,10 +346,12 @@ class DocToolkit:
                                 "value": val,
                             })
             else:
+                next_row = _find_next_empty_row(ws)
                 for row in rows:
                     if not isinstance(row, (list, tuple)):
                         raise ValueError("Each item in rows must be a list of cell values.")
-                    target_row = _find_next_empty_row(ws)
+                    target_row = next_row
+                    next_row += 1
                     row_numbers.append(target_row)
                     for col_idx, raw_val in enumerate(row, start=1):
                         val = _coerce_cell_value(raw_val)
@@ -364,7 +369,18 @@ class DocToolkit:
                                 "value": val,
                             })
 
-            wb.save(str(target))
+            tmp_target = target.with_name(f".{target.stem}.brady_tmp{target.suffix}")
+            try:
+                wb.save(str(tmp_target))
+                tmp_target.replace(target)
+            except PermissionError as err:
+                try:
+                    tmp_target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise PermissionError(
+                    f"Cannot save '{target.name}' because it appears to be open in Excel or locked. Close it and retry."
+                ) from err
             return {
                 "path": str(target),
                 "sheet": ws.title,

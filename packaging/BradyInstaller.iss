@@ -12,9 +12,9 @@ DefaultDirName={localappdata}\Programs\Brady AI Assistant
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-OutputDir=D:\academics\Brady\build_installer\output
+OutputDir=..\build_installer\output
 OutputBaseFilename=BradyAI-Setup-{#MyAppVersion}
-SetupIconFile=D:\academics\Brady\packaging\Brady.ico
+SetupIconFile=Brady.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/fast
 SolidCompression=yes
@@ -28,11 +28,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "autostart"; Description: "Start Brady quietly at Windows sign-in (prevents cold starts)"; GroupDescription: "Startup:"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "BradyAIAssistant"; ValueData: """{app}\{#MyAppExeName}"" --background"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Files]
-Source: "D:\academics\Brady\build_installer\dist\Brady\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "D:\academics\Brady\mobile\build\windows\x64\runner\Release\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb,*.lib,*.exp"
-Source: "D:\academics\Brady\packaging\Brady.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build_installer\dist\Brady\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\mobile\build\windows\x64\runner\Release\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb,*.lib,*.exp"
+Source: "Brady.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\Brady.ico"

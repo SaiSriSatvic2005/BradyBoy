@@ -1,7 +1,6 @@
-from pathlib import Path
 import re
 
-from memory.database import get_db_path
+from memory.database import get_connection, get_db_path
 from memory.memory_manager import retrieve_memory
 from memory.repositories import ProjectRepository, SessionRepository, TaskRepository
 
@@ -28,19 +27,26 @@ class ContextBuilder:
         target = get_db_path()
         if target == ":memory:":
             return None
-        db_file = Path(target)
-        wal_file = Path(f"{db_file}-wal")
         try:
-            st = db_file.stat()
-            wal_st = wal_file.stat() if wal_file.exists() else None
-            return (
-                str(db_file),
-                st.st_mtime_ns,
-                st.st_size,
-                wal_st.st_mtime_ns if wal_st else 0,
-                wal_st.st_size if wal_st else 0,
-            )
-        except OSError:
+            conn = get_connection()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT
+                        (SELECT COUNT(*) FROM memories) AS m_cnt,
+                        (SELECT COALESCE(MAX(updated_at), '') FROM memories) AS m_upd,
+                        (SELECT COUNT(*) FROM projects) AS p_cnt,
+                        (SELECT COALESCE(MAX(updated_at), '') FROM projects) AS p_upd,
+                        (SELECT COUNT(*) FROM tasks) AS t_cnt,
+                        (SELECT COALESCE(MAX(updated_at), '') FROM tasks) AS t_upd,
+                        (SELECT COUNT(*) FROM session_summaries) AS s_cnt,
+                        (SELECT COALESCE(MAX(updated_at), '') FROM session_summaries) AS s_upd
+                    """
+                ).fetchone()
+                return (str(target), *tuple(row)) if row is not None else None
+            finally:
+                conn.close()
+        except Exception:
             return None
 
     def _load_snapshot(self) -> tuple[list[dict], list[dict], list[dict], list[dict]]:

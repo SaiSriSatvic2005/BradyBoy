@@ -12,6 +12,7 @@ datas = [
     (str(ROOT / "database" / "schema.sql"), "database"),
     (str(ROOT / "packaging" / "Brady.ico"), "packaging"),
     (str(ROOT / "packaging" / "Brady_tray.png"), "packaging"),
+    (str(ROOT / "packaging" / "Brady_logo.png"), "packaging"),
 ]
 binaries = []
 hiddenimports = [
@@ -43,6 +44,9 @@ hiddenimports = [
     "pyperclip",
     "mss",
     "pystray._win32",
+    "tkinter",
+    "PIL.ImageTk",
+    "websocket",
 ]
 
 for pkg in (
@@ -72,7 +76,6 @@ for data_pkg in (
     "edge_tts",
     "pystray",
     "_sounddevice_data",
-    "truststore",
 ):
     try:
         datas.extend(collect_data_files(data_pkg))
@@ -127,7 +130,6 @@ excludes = [
     "pytest",
     "_pytest",
     "playwright",
-    "tkinter",
     "matplotlib",
     "scipy",
     "torch",

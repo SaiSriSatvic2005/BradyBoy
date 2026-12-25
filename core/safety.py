@@ -46,9 +46,14 @@ FORBIDDEN_PATH_TOKENS = (
     ".env",
     ".ssh",
     "id_rsa",
+    "id_ed25519",
+    ".pem",
+    ".aws",
+    ".kube",
     ".git/config",
     ".git\\config",
     "credentials",
+    "login data",
 )
 
 PATH_ARG_KEYS = {
@@ -61,14 +66,24 @@ PATH_ARG_KEYS = {
     "folder",
     "src",
     "dst",
+    "dest",
     "source",
     "target",
     "target_path",
+    "filename",
+    "output_path",
+    "save_path",
+    "reference_path",
 }
 
 SECRET_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
     re.compile(r"sk-[0-9A-Za-z]{16,}"),
+    re.compile(r"gh[pousr]_[0-9A-Za-z]{20,}"),
+    re.compile(r"github_pat_[0-9A-Za-z_]{22,}"),
+    re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"ya29\.[0-9A-Za-z\-_]{20,}"),
     re.compile(r"(Bearer\s+)[0-9A-Za-z._\-+/=]{12,}", re.IGNORECASE),
     # Quoted secret assignments or JSON values, e.g. DB_PASSWORD="abc" or "api_key": "abc"
     re.compile(
@@ -91,6 +106,8 @@ def redact_secrets(text: str) -> str:
     redacted = text
     if settings.gemini_api_key and len(settings.gemini_api_key) >= 8:
         redacted = redacted.replace(settings.gemini_api_key, "[REDACTED_SECRET]")
+    if settings.api_token and len(settings.api_token) >= 8:
+        redacted = redacted.replace(settings.api_token, "[REDACTED_SECRET]")
 
     for pattern in SECRET_PATTERNS:
         if pattern.groups == 3:
@@ -103,6 +120,24 @@ def redact_secrets(text: str) -> str:
             redacted = pattern.sub("[REDACTED_SECRET]", redacted)
 
     return redacted
+
+
+_PRIVACY_WINDOW_RE = re.compile(
+    r"(?:\b1password\b|\bbitwarden\b|\bkeepass\b|\blastpass\b|\bdashlane\b|"
+    r"\bincognito\b|\binprivate\b|\bpasswords?\b|\b2fa\b|\bauthenticator\b|\bone[- ]time password\b|"
+    r"(?<!memory )(?<!power )(?<!river )(?<!food )(?<!blood )(?<!code )\bbank\b|"
+    r"\bnet\s*banking\b|\bonline\s*banking\b|\.env\b)",
+    re.IGNORECASE,
+)
+
+
+def is_sensitive_window_title(title: str) -> str | None:
+    """Canonical privacy classifier: returns matched pattern/token if title is sensitive, else None."""
+    clean = (title or "").strip()
+    if not clean:
+        return None
+    match = _PRIVACY_WINDOW_RE.search(clean)
+    return match.group(0).lower() if match else None
 
 
 def redact_value(value: Any) -> Any:

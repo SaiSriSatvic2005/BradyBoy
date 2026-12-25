@@ -319,16 +319,25 @@ def _apply_voice_dsp(samples, sample_rate: int, effect: str | None = "batman"):
         return out
 
     def _fast_lowpass(signal: np.ndarray, cutoff_hz: float) -> np.ndarray:
+        # Exact 1-pole recursive IIR filter (faster, zero FIR kernel truncation artifacts)
         alpha = min(0.95, (2.0 * math.pi * cutoff_hz) / (sample_rate + 2.0 * math.pi * cutoff_hz))
-        win = max(16, min(512, int(math.ceil(5.5 / max(alpha, 1e-4)))))
-        kernel = (alpha * ((1.0 - alpha) ** np.arange(win, dtype=np.float32))).astype(np.float32)
-        ksum = float(np.sum(kernel))
-        if ksum > 0:
-            kernel /= ksum
-        out = np.empty_like(signal)
-        for ch_idx in range(signal.shape[1]):
-            out[:, ch_idx] = np.convolve(signal[:, ch_idx], kernel, mode="full")[: signal.shape[0]]
-        return out
+        n = signal.shape[0]
+        if n <= 1:
+            return signal.copy()
+        try:
+            from scipy.signal import lfilter
+
+            return lfilter([alpha], [1.0, -(1.0 - alpha)], signal, axis=0).astype(np.float32)
+        except Exception:
+            win = max(16, min(512, int(math.ceil(5.5 / max(alpha, 1e-4)))))
+            kernel = (alpha * ((1.0 - alpha) ** np.arange(win, dtype=np.float32))).astype(np.float32)
+            ksum = float(np.sum(kernel))
+            if ksum > 0:
+                kernel /= ksum
+            out = np.empty_like(signal)
+            for ch_idx in range(signal.shape[1]):
+                out[:, ch_idx] = np.convolve(signal[:, ch_idx], kernel, mode="full")[:n]
+            return out
 
     def _add_echo(signal: np.ndarray, delay_ms: float, gain: float) -> np.ndarray:
         delay = max(1, int(sample_rate * (delay_ms / 1000.0)))
@@ -478,7 +487,6 @@ def _play_mp3_bytes(
     sd.stop()
     sd.play(samples, samplerate=decoded.sample_rate)
     duration = len(samples) / float(decoded.sample_rate)
-    wait_ev = threading.Event()
     if stop_event is None:
         sd.wait()
         return True
@@ -486,22 +494,9 @@ def _play_mp3_bytes(
     elapsed = 0.0
     step = 0.05
     while elapsed < duration + 0.08:
-        if stop_event.is_set():
+        if stop_event.wait(step):
             sd.stop()
             return True
-        if sys.platform == "win32":
-            try:
-                import msvcrt
-
-                if msvcrt.kbhit():
-                    ch = msvcrt.getch()
-                    if ch in (b"\x1b", b"\x03"):
-                        stop_event.set()
-                        sd.stop()
-                        return True
-            except Exception:
-                pass
-        wait_ev.wait(step)
         elapsed += step
     sd.wait()
     return True
@@ -634,7 +629,8 @@ class TTSEngine:
                                 return True
                         else:
                             # Pipeline next chunk synthesis while current chunk plays for sub-second first audio
-                            with ThreadPoolExecutor(max_workers=1) as pool:
+                            pool = ThreadPoolExecutor(max_workers=1)
+                            try:
                                 next_fut = pool.submit(
                                     _synthesize_edge_mp3,
                                     chunks[0],
@@ -663,6 +659,9 @@ class TTSEngine:
                                         played_any = True
                                 if played_any:
                                     return True
+                            finally:
+                                # Never block barge-in waiting up to 20s for an abandoned HTTP synth
+                                pool.shutdown(wait=False, cancel_futures=True)
                     except Exception:
                         pass
                 if self.provider in {"piper", "fast"} and self.fallback_speaker is safe_windows_speak:

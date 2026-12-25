@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from typing import Any
@@ -67,20 +67,36 @@ class SessionRepository:
             conn.close()
 
     @staticmethod
-    def get_session_messages(session_id: int, limit: int = 50) -> list[dict[str, Any]]:
+    def get_session_messages(session_id: int, limit: int = 50, from_end: bool = False) -> list[dict[str, Any]]:
         _validate_positive_limit(limit)
         conn = get_connection()
         try:
-            rows = conn.execute(
-                """
-                SELECT id, session_id, role, content, created_at
-                FROM messages
-                WHERE session_id = ?
-                ORDER BY id ASC
-                LIMIT ?
-                """,
-                (session_id, limit),
-            ).fetchall()
+            if from_end:
+                rows = conn.execute(
+                    """
+                    SELECT id, session_id, role, content, created_at
+                    FROM (
+                        SELECT id, session_id, role, content, created_at
+                        FROM messages
+                        WHERE session_id = ?
+                        ORDER BY id DESC
+                        LIMIT ?
+                    )
+                    ORDER BY id ASC
+                    """,
+                    (session_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, session_id, role, content, created_at
+                    FROM messages
+                    WHERE session_id = ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (session_id, limit),
+                ).fetchall()
             return [dict(row) for row in rows]
         finally:
             conn.close()
@@ -394,7 +410,7 @@ class ReminderRepository:
         conn = get_connection()
         try:
             cursor = conn.execute(
-                "UPDATE reminders SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
+                "UPDATE reminders SET status = 'cancelled' WHERE id = ? AND status IN ('pending', 'triggered')",
                 (reminder_id,),
             )
             conn.commit()
@@ -402,11 +418,89 @@ class ReminderRepository:
         finally:
             conn.close()
 
+    @staticmethod
+    def list_triggered_reminders(limit: int = 30) -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, title, remind_at, status, created_at, triggered_at
+                FROM reminders
+                WHERE status = 'triggered'
+                ORDER BY triggered_at DESC, id DESC
+                LIMIT ?
+                """,
+                (max(1, min(100, int(limit))),),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def count_triggered_reminders() -> int:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM reminders WHERE status = 'triggered'"
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def acknowledge_reminder(reminder_id: int) -> bool:
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                "UPDATE reminders SET status = 'acknowledged' WHERE id = ? AND status IN ('triggered', 'pending')",
+                (reminder_id,),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+    @staticmethod
+    def acknowledge_all_triggered() -> int:
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                "UPDATE reminders SET status = 'acknowledged' WHERE status = 'triggered'"
+            )
+            conn.commit()
+            return int(cursor.rowcount)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def snooze_reminder(reminder_id: int, minutes: int = 10) -> dict[str, Any] | None:
+        safe_mins = max(1, min(1440, int(minutes)))
+        next_dt = datetime.now(timezone.utc) + timedelta(minutes=safe_mins)
+        next_iso = next_dt.isoformat()
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                """
+                UPDATE reminders
+                SET status = 'pending', remind_at = ?, triggered_at = NULL
+                WHERE id = ? AND status IN ('triggered', 'pending')
+                """,
+                (next_iso, reminder_id),
+            )
+            conn.commit()
+            if cursor.rowcount != 1:
+                return None
+            row = conn.execute(
+                "SELECT id, title, remind_at, status, created_at FROM reminders WHERE id = ?",
+                (reminder_id,),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
 
 class BackgroundJobRepository:
     """Manages async background task state for non-blocking conversations."""
-
-    VALID_STATUSES = {"queued", "running", "completed", "failed"}
 
     @staticmethod
     def create_job(prompt: str) -> int:
@@ -468,6 +562,24 @@ class BackgroundJobRepository:
                 (error_text, job_id),
             )
             conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def recover_interrupted_jobs() -> int:
+        conn = get_connection()
+        try:
+            cur = conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'failed',
+                    error_text = 'Interrupted because Brady Core restarted while this job was running.',
+                    completed_at = CURRENT_TIMESTAMP
+                WHERE status IN ('running', 'queued')
+                """
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
         finally:
             conn.close()
 

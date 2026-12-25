@@ -5,7 +5,7 @@ import time
 from typing import Any, Protocol
 
 from core.safety import redact_secrets
-from tools.computer_tools import PRIVACY_BLOCKED_WINDOW_TOKENS
+from tools.computer_tools import ensure_dpi_aware
 
 
 SW_RESTORE = 9
@@ -15,6 +15,7 @@ WM_CLOSE = 0x0010
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 MONITOR_DEFAULTTONEAREST = 0x00000002
+DWMWA_CLOAKED = 14
 
 
 class _MONITORINFO(ctypes.Structure):
@@ -26,9 +27,11 @@ class _MONITORINFO(ctypes.Structure):
     ]
 
 
+from core.safety import is_sensitive_window_title as _canonical_is_sensitive
+
+
 def is_sensitive_window_title(title: str) -> bool:
-    lowered = (title or "").strip().lower()
-    return any(token in lowered for token in PRIVACY_BLOCKED_WINDOW_TOKENS)
+    return _canonical_is_sensitive(title) is not None
 
 
 class WindowBackend(Protocol):
@@ -48,14 +51,32 @@ class WindowsWindowBackend:
 
         import psutil
 
+        ensure_dpi_aware()
         user32 = ctypes.windll.user32
+        dwmapi = getattr(ctypes.windll, "dwmapi", None)
         fg_hwnd = int(user32.GetForegroundWindow() or 0)
         windows: list[dict[str, Any]] = []
+        proc_cache: dict[int, str] = {}
 
         enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
+        def _is_cloaked(hwnd) -> bool:
+            if dwmapi is None:
+                return False
+            try:
+                cloaked = wintypes.DWORD(0)
+                hr = dwmapi.DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    ctypes.byref(cloaked),
+                    ctypes.sizeof(cloaked),
+                )
+                return hr == 0 and bool(cloaked.value)
+            except Exception:
+                return False
+
         def _callback(hwnd, _lparam):
-            if not user32.IsWindowVisible(hwnd):
+            if not user32.IsWindowVisible(hwnd) or _is_cloaked(hwnd):
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
@@ -75,11 +96,15 @@ class WindowsWindowBackend:
 
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            proc_name = ""
-            try:
-                proc_name = psutil.Process(int(pid.value)).name()
-            except Exception:
-                proc_name = ""
+            pid_int = int(pid.value)
+            if pid_int in proc_cache:
+                proc_name = proc_cache[pid_int]
+            else:
+                try:
+                    proc_name = psutil.Process(pid_int).name()
+                except Exception:
+                    proc_name = ""
+                proc_cache[pid_int] = proc_name
 
             sensitive = is_sensitive_window_title(title)
             windows.append({
@@ -87,7 +112,7 @@ class WindowsWindowBackend:
                 "title": "[SENSITIVE_WINDOW]" if sensitive else redact_secrets(title),
                 "raw_title": title,
                 "process_name": proc_name,
-                "pid": int(pid.value),
+                "pid": pid_int,
                 "bounds": {
                     "left": int(rect.left),
                     "top": int(rect.top),
@@ -106,6 +131,7 @@ class WindowsWindowBackend:
     def focus_handle(self, handle: int) -> bool:
         if sys.platform != "win32":
             return False
+        ensure_dpi_aware()
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         hwnd = wintypes.HWND(int(handle))
@@ -141,11 +167,14 @@ class WindowsWindowBackend:
         if not user32.IsWindow(hwnd):
             return False
         if action == "minimize":
-            return bool(user32.ShowWindow(hwnd, SW_MINIMIZE) or True)
+            user32.ShowWindow(hwnd, SW_MINIMIZE)
+            return bool(user32.IsIconic(hwnd))
         if action == "maximize":
-            return bool(user32.ShowWindow(hwnd, SW_MAXIMIZE) or True)
+            user32.ShowWindow(hwnd, SW_MAXIMIZE)
+            return bool(user32.IsZoomed(hwnd))
         if action == "restore":
-            return bool(user32.ShowWindow(hwnd, SW_RESTORE) or True)
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            return bool(not user32.IsIconic(hwnd) and not user32.IsZoomed(hwnd))
         if action == "close":
             return bool(user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
         raise ValueError(f"Unsupported window action '{action}'.")
@@ -154,6 +183,7 @@ class WindowsWindowBackend:
         """Return taskbar-safe monitor work area bounds."""
         if sys.platform != "win32":
             return {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        ensure_dpi_aware()
         user32 = ctypes.windll.user32
         hwnd = wintypes.HWND(int(handle)) if handle else user32.GetForegroundWindow()
         try:
@@ -181,6 +211,7 @@ class WindowsWindowBackend:
     def set_window_bounds(self, handle: int, left: int, top: int, width: int, height: int) -> bool:
         if sys.platform != "win32":
             return False
+        ensure_dpi_aware()
         user32 = ctypes.windll.user32
         hwnd = wintypes.HWND(int(handle))
         if not user32.IsWindow(hwnd):
@@ -207,20 +238,20 @@ class WindowToolkit:
     def __init__(self, backend: WindowBackend | None = None):
         self.backend = backend or WindowsWindowBackend()
 
-    def _find_matching_window(self, query: str) -> dict[str, Any]:
+    def _find_matching_window(self, query: str, windows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         clean = (query or "").strip().lower()
         if not clean:
             raise ValueError("window title or app query cannot be empty.")
 
-        windows = self.backend.list_windows()
+        candidates = self.backend.list_windows() if windows is None else windows
         # Exact title/process match first, then substring match
-        for win in windows:
+        for win in candidates:
             raw_title = str(win.get("raw_title") or win.get("title") or "").lower()
             proc = str(win.get("process_name") or "").lower()
             if clean == raw_title or clean == proc or clean == proc.removesuffix(".exe"):
                 return win
 
-        for win in windows:
+        for win in candidates:
             raw_title = str(win.get("raw_title") or win.get("title") or "").lower()
             proc = str(win.get("process_name") or "").lower()
             if clean in raw_title or clean in proc:
@@ -244,8 +275,8 @@ class WindowToolkit:
             })
         return out
 
-    def _resolve_non_sensitive(self, title_query: str) -> dict[str, Any]:
-        win = self._find_matching_window(title_query)
+    def _resolve_non_sensitive(self, title_query: str, windows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        win = self._find_matching_window(title_query, windows=windows)
         if win.get("is_sensitive") or is_sensitive_window_title(str(win.get("raw_title", ""))):
             raise PermissionError(
                 f"Cannot automate or focus sensitive window '{win.get('title', 'protected')}'."
@@ -301,9 +332,14 @@ class WindowToolkit:
             raise ValueError(f"Unsupported snap zone '{zone}'. Choose from: {sorted(zones)}")
         return zones[clean]
 
-    def snap_window(self, title_query: str, zone: str = "left") -> dict[str, Any]:
+    def snap_window(
+        self,
+        title_query: str,
+        zone: str = "left",
+        _windows: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Snap a window cleanly to a monitor work-area zone (left, right, 2x2 quadrants, etc.)."""
-        win = self._resolve_non_sensitive(title_query)
+        win = self._resolve_non_sensitive(title_query, windows=_windows)
         handle = int(win["handle"])
         get_work = getattr(self.backend, "get_work_area", None)
         set_bounds = getattr(self.backend, "set_window_bounds", None)
@@ -339,9 +375,10 @@ class WindowToolkit:
         if clean_layout not in layout_zones:
             raise ValueError(f"Unsupported layout '{layout}'. Allowed: {sorted(layout_zones)}")
         zones = layout_zones[clean_layout]
+        snapshot = self.backend.list_windows()
         placed: list[dict[str, Any]] = []
         for idx, query in enumerate(window_queries[: len(zones)]):
-            snapped = self.snap_window(query, zone=zones[idx])
+            snapped = self.snap_window(query, zone=zones[idx], _windows=snapshot)
             self.backend.focus_handle(int(snapped["handle"]))
             placed.append(snapped)
         return {

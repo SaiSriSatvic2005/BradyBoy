@@ -89,7 +89,7 @@ _STOP_ASSISTANT_PHRASES = (
 )
 
 
-_BRADY_NAME_PATTERN = r"(?:brady|bradi|braidy|bradey)"
+_BRADY_NAME_PATTERN = r"(?:brady|bradi|braidy|bradey|breedy|bready|prady|freddy|ब्राडी|ब्रेडी)"
 _LEADING_FILLERS = r"(?:(?:uh|um|well|wait|so|oh|yo|alright|right|hey|ok|okay|please|listen|sorry|excuse\s+me)[\s,]+)*"
 _PREPOSITION_BEFORE_NAME = re.compile(
     rf"\b(?:about|for|with|to|from|of|like|named|called|is|was|are|tell|ask)\s+{_BRADY_NAME_PATTERN}\b[.,!?]*$",
@@ -254,6 +254,160 @@ _NON_ASSISTANT_STOP_OBJECT_RE = re.compile(
 )
 
 _BRADY_WORD_RE = re.compile(rf"\b{_BRADY_NAME_PATTERN}\b", re.IGNORECASE)
+
+
+_ACTIVE_STOP_TASK_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|please|uh|um|wait)\s+)*(?:brady\s+)?"
+    r"(?:stop(?:\s+(?:it|now|that|this|here|painting|drawing|sketching|art|working|doing\s+that|the\s+task|task|current\s+task|everything|action|the\s+action|please))?"
+    r"|cancel(?:\s+(?:it|that|this|now|the\s+task|task|painting|drawing))?"
+    r"|abort(?:\s+(?:it|that|now|task|the\s+task|painting|drawing))?"
+    r"|halt|freeze|never\s*mind|enough|hold\s+on|stop\s+brady|brady\s+stop)$",
+    re.IGNORECASE,
+)
+
+_ACTIVE_REPLACE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|please)\s+)*(?:brady[\s,]+)?"
+    r"(?:stop(?:\s+(?:that|it|painting|drawing|this|now))?[\s,]+(?:and\s+)?"
+    r"|no[\s,]+(?:actually\s+|instead\s+)?"
+    r"|actually[\s,]+"
+    r"|instead(?:\s+of\s+that)?[\s,]+"
+    r"|forget\s+(?:that|it)[\s,]+"
+    r"|cancel\s+(?:that|it)[\s,]+and\s+"
+    r"|never\s*mind[\s,]+"
+    r"|wait[\s,]+(?!a\s+(?:second|sec|minute|min|moment)\b|up\b|please\b))"
+    r"(.+)$",
+    re.IGNORECASE,
+)
+
+_ACTIVE_APPEND_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|please)\s+)*(?:brady[\s,]+)?"
+    r"(?:and\s+also|also|plus|after\s+(?:that|this)|then|next|when\s+(?:you(?:'re| are)\s+)?done)[\s,]+(.+)$",
+    re.IGNORECASE,
+)
+
+
+def classify_active_task_voice_command(
+    transcript: str,
+    wake_word: str = "hey brady",
+) -> dict[str, Any]:
+    """
+    Classify live microphone speech heard WHILE Brady is actively executing a task
+    (e.g. painting in MS Paint, generating art, browsing, or running multi-step tools).
+
+    Actions:
+    - 'ignore': blank or Whisper hallucination noise (never aborts a task)
+    - 'stop_assistant': explicitly turn off/stop the live mic itself
+    - 'stop_task': immediately stop the ongoing task on the spot while keeping live mic ON
+    - 'overlay_replace': immediately interrupt the current task and run `command` next
+    - 'overlay_append': queue extra `command` to execute right after the current task finishes
+    """
+    clean = (transcript or "").strip()
+    if not clean:
+        return {"action": "ignore", "command": ""}
+
+    normalized_full = " ".join(re.sub(r"[^a-z0-9\s]", " ", clean.lower()).split())
+    if not normalized_full or len(normalized_full) <= 1 or normalized_full in _WHISPER_HALLUCINATION_PHRASES:
+        return {"action": "ignore", "command": ""}
+
+    has_pc_target = bool(_OS_HARDWARE_TARGETS.search(clean))
+
+    # 1. Explicit live-mic shutdown phrases (keep distinct from stopping just the task)
+    _MIC_OFF_PHRASES = (
+        "stop listening",
+        "pause listening",
+        "stop live",
+        "end live",
+        "stop live listening",
+        "stop live mode",
+        "stop live voice",
+        "turn off live",
+        "turn off mic",
+        "turn off the mic",
+        "turn off microphone",
+        "stop the mic",
+        "stop mic",
+        "mute mic",
+        "mute the mic",
+        "mute microphone",
+        "mute listening",
+        "bye brady",
+        "goodbye brady",
+        "brady shutdown",
+        "brady shut down",
+        "shutdown brady",
+        "shut down brady",
+    )
+    if not has_pc_target and any(re.search(rf"\b{re.escape(p)}\b", normalized_full) for p in _MIC_OFF_PHRASES):
+        return {
+            "action": "stop_assistant",
+            "command": clean,
+            "reply": "Stopped the task and paused voice mode.",
+        }
+
+    # 2. Pure stop-current-task phrases (keeps Live Mic active!)
+    if not has_pc_target and _ACTIVE_STOP_TASK_RE.match(normalized_full):
+        return {
+            "action": "stop_task",
+            "command": "",
+            "reply": "Stopped.",
+        }
+
+    # 3. Trailing stop-task phrases ("you can stop painting now", "cancel that brady")
+    if (
+        not has_pc_target
+        and len(normalized_full.split()) <= 7
+        and re.search(r"\b(?:stop|cancel|abort|halt|freeze)\b", normalized_full)
+        and re.search(r"\b(?:painting|drawing|sketching|this|that|it|now|task|action|here|brady|bradi|braidy|bradey)\b", normalized_full)
+        and not re.search(r"\band\b|\bthen\b|\binstead\b", normalized_full)
+    ):
+        return {
+            "action": "stop_task",
+            "command": "",
+            "reply": "Stopped.",
+        }
+
+    # 4. Additive overlay ("also open notepad", "after that save it", "plus check the time")
+    append_match = _ACTIVE_APPEND_PREFIX_RE.match(clean)
+    if append_match:
+        extra = append_match.group(1).strip(" ,.;:!?")
+        if extra:
+            return {
+                "action": "overlay_append",
+                "command": extra,
+                "reply": f"Got it — I'll do that next: {extra}",
+            }
+
+    # 5. Immediate redirect / replace ("instead draw a star", "no, open Chrome", "stop and draw a cat")
+    replace_match = _ACTIVE_REPLACE_PREFIX_RE.match(clean)
+    if replace_match:
+        replacement = replace_match.group(1).strip(" ,.;:!?")
+        if replacement:
+            if not has_pc_target and _ACTIVE_STOP_TASK_RE.match(" ".join(re.sub(r"[^a-z0-9\s]", " ", replacement.lower()).split())):
+                return {"action": "stop_task", "command": "", "reply": "Stopped."}
+            return {
+                "action": "overlay_replace",
+                "command": replacement,
+                "reply": f"Stopping and switching to: {replacement}",
+            }
+
+    # 6. Any other spoken command while busy: strip wake prefix if present and queue as overlay
+    woke, remainder = extract_flexible_wake_command(clean, wake_word=wake_word)
+    cmd = (remainder if woke else clean).strip(" ,.;:")
+    if not cmd:
+        return {"action": "ignore", "command": ""}
+    norm_cmd = " ".join(re.sub(r"[^a-z0-9\s]", " ", cmd.lower()).split())
+    if not has_pc_target and _ACTIVE_STOP_TASK_RE.match(norm_cmd):
+        return {"action": "stop_task", "command": "", "reply": "Stopped."}
+    if norm_cmd in _WHISPER_HALLUCINATION_PHRASES or len(norm_cmd) <= 2 or norm_cmd in {
+        "wait a second", "wait a sec", "wait a minute", "wait a min",
+        "wait a moment", "wait up", "wait please", "hold on", "just a second", "one second",
+    }:
+        return {"action": "ignore", "command": ""}
+    return {
+        "action": "overlay_append",
+        "command": cmd,
+        "reply": f"Queued next: {cmd}",
+    }
 
 
 def classify_local_voice_intent(
@@ -511,8 +665,11 @@ def _record_vad_webrtcvad(
     stop_event: threading.Event | None = None,
     on_barge_in: Callable[[], None] | None = None,
     existing_stream: Any | None = None,
+    on_partial: Callable[[str], None] | None = None,
+    partial_transcriber: Callable[[bytes], str | None] | None = None,
+    partial_interval_seconds: float = 0.55,
 ) -> bytes | None:
-    """High-accuracy speech capture using sounddevice + WebRTC VAD + adaptive noise floor + barge-in."""
+    """High-accuracy speech capture using sounddevice + WebRTC VAD + live partial streaming + barge-in."""
     import sounddevice as sd
     import webrtcvad
 
@@ -527,6 +684,37 @@ def _record_vad_webrtcvad(
     start_time = time.monotonic()
     speech_started_at = 0.0
     last_speech_at = 0.0
+    last_partial_at = 0.0
+    partial_busy = threading.Event()
+    last_partial_text = ""
+
+    def _maybe_emit_partial(now_t: float) -> None:
+        nonlocal last_partial_at
+        if on_partial is None or partial_transcriber is None:
+            return
+        if partial_busy.is_set():
+            return
+        if (now_t - speech_started_at) < 0.45 or (now_t - last_partial_at) < partial_interval_seconds:
+            return
+        if not recorded_chunks:
+            return
+        last_partial_at = now_t
+        snapshot_pcm = b"".join(recorded_chunks)
+        partial_busy.set()
+
+        def _worker() -> None:
+            nonlocal last_partial_text
+            try:
+                txt = (partial_transcriber(snapshot_pcm) or "").strip()
+                if txt and txt != last_partial_text and not (stop_event is not None and stop_event.is_set()):
+                    last_partial_text = txt
+                    on_partial(txt)
+            except Exception:
+                pass
+            finally:
+                partial_busy.clear()
+
+        threading.Thread(target=_worker, daemon=True, name="brady-stt-partial").start()
 
     def _loop(stream) -> bytes | None:
         nonlocal speaking, consecutive_speech, barge_in_frames
@@ -616,8 +804,10 @@ def _record_vad_webrtcvad(
                         recorded_chunks.extend(pre_roll)
             else:
                 recorded_chunks.append(pcm)
+                now_p = time.monotonic()
                 if is_voiced and rms >= max(min_speech_rms * 0.75, min(noise_floor * 1.9, 0.032)):
-                    last_speech_at = time.monotonic()
+                    last_speech_at = now_p
+                _maybe_emit_partial(now_p)
         if not recorded_chunks:
             return None
         return _pcm_to_wav_bytes(recorded_chunks, sample_rate=sample_rate)
@@ -636,7 +826,7 @@ def _record_vad_webrtcvad(
 
 def _record_vad_winmm(
     sample_rate: int = 16000,
-    silence_seconds: float = 0.85,
+    silence_seconds: float = 0.45,
     listen_timeout_seconds: float = 20.0,
     max_utterance_seconds: float = 25.0,
     min_speech_rms: float = 0.015,
@@ -758,6 +948,8 @@ def record_vad_utterance_wav(
     stop_event: threading.Event | None = None,
     on_barge_in: Callable[[], None] | None = None,
     existing_stream: Any | None = None,
+    on_partial: Callable[[str], None] | None = None,
+    partial_transcriber: Callable[[bytes], str | None] | None = None,
 ) -> bytes | None:
     """
     Continuously monitor the Windows microphone using WebRTC VAD (with winmm fallback)
@@ -779,6 +971,8 @@ def record_vad_utterance_wav(
             stop_event=stop_event,
             on_barge_in=on_barge_in,
             existing_stream=existing_stream,
+            on_partial=on_partial,
+            partial_transcriber=partial_transcriber,
         )
     except Exception:
         return _record_vad_winmm(
@@ -793,10 +987,149 @@ def record_vad_utterance_wav(
 
 
 BRADY_WHISPER_INITIAL_PROMPT = (
-    "Hey Brady. Brady, open Brave, open Chrome, go to Gmail, open YouTube, "
-    "take a screenshot, look at my screen, close Camera, tile windows, snap left, "
-    "yes, no, approve, deny, confirm, cancel, stop listening, shut down my PC, check my tasks."
+    "Hey Brady, open Chrome, open Brave, open YouTube, play, pause, resume, mute, next video, "
+    "previous video, scroll down, click, type, search, send email, forward message, subscribe. "
+    "Natural Indian English with occasional Telugu or Hindi words."
 )
+
+# Visible desktop/OS actions where the user already sees the result — no TTS narration needed in 'smart' mode.
+ACTION_SILENT_TOOLS = frozenset({
+    "open_application",
+    "open_url_in_browser",
+    "focus_window",
+    "window_action",
+    "snap_window",
+    "tile_windows",
+    "visual_click",
+    "ui_click",
+    "ui_type",
+    "navigate_menu_path",
+    "gui_click",
+    "gui_type",
+    "gui_hotkey",
+    "gui_scroll",
+    "gui_drag",
+    "set_volume",
+    "set_mute",
+    "set_brightness",
+    "write_clipboard",
+    "replace_focused_editor",
+    "copy_image_to_clipboard",
+    "copy_file_to_clipboard",
+    "select_file_in_dialog",
+    "browser_navigate",
+    "browser_click",
+    "browser_type",
+    "browser_press_key",
+    "browser_fill_form_batch",
+    "execute_organize_directory",
+    "execute_smart_organize",
+    "execute_batch_rename",
+    "undo_last_file_action",
+    "append_excel_rows",
+    "write_excel_cells",
+    "create_slide_table",
+    "append_docx_notes",
+    "paint_open",
+    "paint_draw_preset",
+    "paint_draw_scene",
+    "paint_generate_art",
+    "paint_trace_reference",
+    "paint_live_draw",
+    "paint_live_sketch_image",
+    "capture_photo",
+    "watch_and_capture",
+    "power_action",
+    "cancel_pending_shutdown",
+    "manage_task",
+    "manage_reminder",
+    "save_user_memory",
+    "wait_for_window",
+})
+
+# Read/query tools where the user explicitly asked for spoken information back.
+ANSWER_SPEAK_TOOLS = frozenset({
+    "get_time",
+    "get_system_info",
+    "get_volume",
+    "get_brightness",
+    "search_web",
+    "fetch_webpage",
+    "analyze_screen",
+    "analyze_image_file",
+    "search_memories",
+    "list_projects_and_tasks",
+    "list_open_windows",
+    "list_installed_apps",
+    "list_files",
+    "list_permitted_directory",
+    "read_permitted_file",
+    "read_clipboard",
+    "read_focused_editor",
+    "ui_read_text",
+    "inspect_app_ui",
+    "browser_read_page",
+    "extract_document_text",
+    "inspect_project_status",
+    "search_files",
+    "list_undo_history",
+})
+
+
+def should_speak_turn(
+    turn: AgentTurnResult,
+    *,
+    speak_replies: bool = True,
+    reply_mode: str = "smart",
+) -> tuple[bool, str]:
+    """
+    Decide whether Brady should synthesize TTS for a finished turn.
+    In 'smart' (action-silent live mode), visible desktop actions skip TTS completely
+    so latency drops and the microphone stays immediately open for the next command.
+    """
+    if not speak_replies:
+        return False, "muted"
+    mode = str(reply_mode or "smart").strip().lower()
+    if mode == "off":
+        return False, "muted"
+    if mode == "always":
+        return True, "always"
+    if turn.approval_request is not None:
+        return True, "approval"
+    if getattr(turn, "interrupted", False):
+        return False, "interrupted"
+
+    events = list(turn.tool_events or [])
+    if not events:
+        return True, "answer"
+
+    saw_action = False
+    saw_answer = False
+    saw_error = False
+    saw_stop = False
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        tname = str(ev.get("tool") or "").strip().lower()
+        res = ev.get("result")
+        if isinstance(res, dict) and res.get("success") is False and not res.get("interrupted"):
+            saw_error = True
+        if tname == "assistant_control":
+            saw_stop = True
+        elif tname in ANSWER_SPEAK_TOOLS:
+            saw_answer = True
+        elif tname in ACTION_SILENT_TOOLS:
+            saw_action = True
+
+    if saw_error:
+        return True, "error"
+    if saw_stop and not saw_answer:
+        return True, "control_stop"
+    if saw_answer:
+        return True, "answer"
+    if saw_action:
+        return False, "action_visible"
+    return True, "answer"
 
 _WHISPER_HALLUCINATION_PHRASES = {
     "you",
@@ -998,26 +1331,71 @@ class LocalWhisperSTT:
             if 0.0005 < rms < 0.04:
                 arr = np.clip(arr * min(8.0, 0.08 / rms), -0.98, 0.98).astype(np.float32)
 
-            # Outer WebRTC/WinMM VAD already endpoints speech; skip redundant Silero vad_filter
-            # so brief 1-2 word commands aren't dropped and CPU decode starts immediately.
+            # Outer WebRTC/WinMM VAD already endpoints speech; use auto language detect on
+            # multilingual models (e.g. 'small') so Indian English + Telugu/Hindi code-switching works.
+            whisper_lang = "en" if self.model_name.lower().endswith(".en") else None
             with self._transcribe_lock:
                 segments, _ = self._model.transcribe(
                     arr,
-                    beam_size=1,
+                    beam_size=2,
+                    best_of=2,
+                    temperature=0.0,
                     vad_filter=False,
                     condition_on_previous_text=False,
-                    language="en",
+                    no_speech_threshold=0.65,
+                    log_prob_threshold=-1.0,
+                    compression_ratio_threshold=2.2,
+                    language=whisper_lang,
                     initial_prompt=BRADY_WHISPER_INITIAL_PROMPT,
                 )
                 kept = [
                     seg.text.strip()
                     for seg in segments
-                    if seg.text.strip() and getattr(seg, "no_speech_prob", 0.0) < 0.85
+                    if seg.text.strip() and getattr(seg, "no_speech_prob", 0.0) < 0.65
                 ]
             text = " ".join(kept).strip()
             return redact_secrets(text)
         except Exception:
             return None
+
+    def transcribe_pcm_partial(self, pcm_bytes: bytes, sample_rate: int = 16000) -> str | None:
+        """Fast non-blocking partial transcript while the user is still speaking (skips if lock busy)."""
+        if self._failed or not pcm_bytes or self._model is None:
+            return None
+        if not self._transcribe_lock.acquire(blocking=False):
+            return None
+        try:
+            import numpy as np
+
+            # Keep only the latest 4.5s window so live partials stay sub-400ms on laptop CPU
+            max_bytes = int(sample_rate * 2 * 4.5)
+            raw = pcm_bytes[-max_bytes:] if len(pcm_bytes) > max_bytes else pcm_bytes
+            arr = np.frombuffer(raw[: len(raw) - (len(raw) % 2)], dtype=np.int16).astype(np.float32) / 32768.0
+            if len(arr) < sample_rate // 4:
+                return None
+            rms = float(np.sqrt(np.mean(arr * arr)))
+            if 0.0005 < rms < 0.04:
+                arr = np.clip(arr * min(8.0, 0.08 / rms), -0.98, 0.98).astype(np.float32)
+            whisper_lang = "en" if self.model_name.lower().endswith(".en") else None
+            segments, _ = self._model.transcribe(
+                arr,
+                beam_size=1,
+                temperature=0.0,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                language=whisper_lang,
+                initial_prompt=BRADY_WHISPER_INITIAL_PROMPT,
+            )
+            kept = [
+                seg.text.strip()
+                for seg in segments
+                if seg.text.strip() and getattr(seg, "no_speech_prob", 0.0) < 0.70
+            ]
+            return redact_secrets(" ".join(kept).strip()) if kept else None
+        except Exception:
+            return None
+        finally:
+            self._transcribe_lock.release()
 
 
 @dataclass
@@ -1028,6 +1406,7 @@ class VoiceTurnResult:
     spoken_text: str
     tts_played: bool = False
     timings: dict[str, int] | None = None
+    tts_skipped_reason: str | None = None
 
 
 class VoiceAssistant:
@@ -1047,6 +1426,7 @@ class VoiceAssistant:
         use_transcript_routing: bool = False,
         enable_fast_router: bool = False,
         local_only: bool = False,
+        reply_mode: str = "smart",
     ):
         self.brain = brain
         self.speaker = speaker or TTSEngine()
@@ -1060,12 +1440,17 @@ class VoiceAssistant:
         self.use_transcript_routing = use_transcript_routing
         self.enable_fast_router = enable_fast_router
         self.local_only = bool(local_only)
+        self.reply_mode = (
+            str(reply_mode or "smart").strip().lower()
+            if str(reply_mode or "smart").strip().lower() in {"smart", "always", "off"}
+            else "smart"
+        )
         self._active_until: float = 0.0
 
     def _is_tts_speaking(self) -> bool:
         return bool(getattr(self.speaker, "is_speaking", False))
 
-    def _should_verify_speaker(self, audio_bytes: bytes) -> bool:
+    def _should_verify_speaker(self) -> bool:
         if self.speaker_auth is None:
             return False
         if self.require_speaker_auth is True:
@@ -1080,7 +1465,7 @@ class VoiceAssistant:
         emit: Callable[[str], None] | None = None,
         threshold_override: float | None = None,
     ) -> tuple[bool, str, float]:
-        if not self._should_verify_speaker(audio_bytes):
+        if not self._should_verify_speaker():
             return True, "", 1.0
         try:
             if threshold_override is not None:
@@ -1180,17 +1565,20 @@ class VoiceAssistant:
         emit: Callable[[str], None] | None = None,
         route_via_transcript: bool | None = None,
         suppress_low_similarity_noise: bool = False,
+        precomputed_transcript: str | None = None,
+        precomputed_auth: tuple[bool, str, float] | None = None,
     ) -> VoiceTurnResult:
         clean_mime = self._validate_audio_bytes(audio_bytes, mime_type)
         timings: dict[str, int] = {}
 
-        local_stt_attempted = False
-        local_transcript: str | None = None
-        if clean_mime == "audio/wav" and self.local_stt is not None:
+        local_stt_attempted = precomputed_transcript is not None
+        local_transcript: str | None = precomputed_transcript
+        if clean_mime == "audio/wav" and self.local_stt is not None and precomputed_transcript is None:
             local_stt_attempted = True
             t_stt = time.perf_counter()
             local_transcript = self.local_stt.transcribe_wav(bytes(audio_bytes))
             timings["stt_ms"] = int((time.perf_counter() - t_stt) * 1000)
+        if clean_mime == "audio/wav" and (local_stt_attempted or precomputed_transcript is not None):
             if local_transcript == "":
                 return VoiceTurnResult(turn=AgentTurnResult(reply=""), spoken_text="", tts_played=False, timings=timings)
             if local_transcript and suppress_low_similarity_noise:
@@ -1208,9 +1596,13 @@ class VoiceAssistant:
                     return VoiceTurnResult(turn=AgentTurnResult(reply=""), spoken_text="", tts_played=False, timings=timings)
 
         if clean_mime == "audio/wav":
-            t_auth = time.perf_counter()
-            ok, deny_msg, sim_score = self._verify_audio_speaker_with_score(bytes(audio_bytes), emit=emit)
-            timings["auth_ms"] = int((time.perf_counter() - t_auth) * 1000)
+            if precomputed_auth is not None:
+                ok, deny_msg, sim_score = precomputed_auth
+                timings["auth_ms"] = 0
+            else:
+                t_auth = time.perf_counter()
+                ok, deny_msg, sim_score = self._verify_audio_speaker_with_score(bytes(audio_bytes), emit=emit)
+                timings["auth_ms"] = int((time.perf_counter() - t_auth) * 1000)
             if not ok:
                 # In live continuous listening, silently drop background room noise/clicks (sim < 0.22)
                 if suppress_low_similarity_noise and sim_score < 0.22:
@@ -1357,6 +1749,7 @@ class VoiceAssistant:
         self,
         turn: AgentTurnResult,
         speak_reply: bool = True,
+        reply_mode: str | None = None,
     ) -> VoiceTurnResult:
         spoken_text = redact_secrets(turn.reply)
         if turn.approval_request is not None:
@@ -1375,14 +1768,28 @@ class VoiceAssistant:
                         "Please say yes or no."
                     )
             else:
-                spoken_text = (
-                    f"Permission needed to run {req.tool}. "
-                    "Please say yes or no."
-                )
+                try:
+                    from core.ux_narrator import narrate_approval
+
+                    friendly = narrate_approval(req.tool, req.args, req.reason).get("title") or req.tool
+                except Exception:
+                    friendly = req.tool.replace("_", " ")
+                spoken_text = f"Need your OK: {friendly} Say yes or no."
+        eff_mode = self.reply_mode if reply_mode is None else reply_mode
+        should_speak, skip_reason = should_speak_turn(
+            turn,
+            speak_replies=bool(speak_reply and spoken_text),
+            reply_mode=eff_mode,
+        )
         played = False
-        if speak_reply and spoken_text:
+        if should_speak and spoken_text:
             played = bool(self.speaker(spoken_text))
-        return VoiceTurnResult(turn=turn, spoken_text=spoken_text, tts_played=played)
+        return VoiceTurnResult(
+            turn=turn,
+            spoken_text=spoken_text,
+            tts_played=played,
+            tts_skipped_reason=None if should_speak else skip_reason,
+        )
 
     @staticmethod
     def _turn_requested_stop(turn: AgentTurnResult) -> bool:

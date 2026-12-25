@@ -1,5 +1,7 @@
 import os
 import secrets
+import threading
+import time
 from fastapi import Header, HTTPException, WebSocket, status
 
 from config.settings import settings
@@ -23,6 +25,28 @@ class TokenVerifier:
         if not cleaned:
             raise ValueError("BRADY_API_TOKEN must be configured before starting the API.")
         self.expected_token = cleaned
+        self._ticket_lock = threading.Lock()
+        self._ws_tickets: dict[str, float] = {}
+
+    def issue_ws_ticket(self, ttl_seconds: float = 60.0) -> str:
+        """Issue a short-lived single-use WebSocket ticket so permanent API tokens stay out of URLs."""
+        ticket = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with self._ticket_lock:
+            expired = [k for k, exp in self._ws_tickets.items() if exp <= now]
+            for k in expired:
+                self._ws_tickets.pop(k, None)
+            self._ws_tickets[ticket] = now + max(10.0, min(300.0, float(ttl_seconds)))
+        return ticket
+
+    def consume_ws_ticket(self, candidate: str | None) -> bool:
+        if not isinstance(candidate, str) or not candidate.strip():
+            return False
+        clean = candidate.strip()
+        now = time.monotonic()
+        with self._ticket_lock:
+            exp = self._ws_tickets.pop(clean, None)
+        return exp is not None and exp > now
 
     def matches(self, candidate: str | None) -> bool:
         cleaned = _clean_secret_token(candidate)
@@ -51,5 +75,8 @@ class TokenVerifier:
         if auth_header and auth_header.lower().startswith("bearer "):
             if self.matches(auth_header[7:].strip()):
                 return True
+        ticket = websocket.query_params.get("ticket")
+        if ticket and self.consume_ws_ticket(ticket):
+            return True
         query_token = websocket.query_params.get("token")
         return self.matches(query_token)

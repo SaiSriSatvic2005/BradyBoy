@@ -7,7 +7,6 @@ from dotenv import load_dotenv
 
 IS_PACKAGED = bool(getattr(sys, "frozen", False))
 APP_ROOT = Path(sys.executable).resolve().parent if IS_PACKAGED else Path(__file__).resolve().parents[1]
-BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", APP_ROOT)) if IS_PACKAGED else APP_ROOT
 DATA_ROOT = (
     Path(os.getenv("BRADY_DATA_DIR") or (Path(os.getenv("LOCALAPPDATA") or Path.home()) / "BradyAI")).resolve()
     if IS_PACKAGED
@@ -90,7 +89,7 @@ def ensure_first_run_env(env_path: Path | None = None) -> Path:
         "BRADY_API_HOST": "0.0.0.0",
         "BRADY_API_PORT": "8765",
         "BRADY_BRAIN_MODE": "hybrid",
-        "BRADY_STT_MODEL": "tiny.en",
+        "BRADY_STT_MODEL": "base.en",
         "BRADY_TTS_PROVIDER": "edge",
         "BRADY_TTS_VOICE": "batman",
     }
@@ -146,7 +145,7 @@ class Settings:
     gemini_live_model: str = os.getenv(
         "BRADY_GEMINI_LIVE_MODEL", "gemini-3.1-flash-live-preview"
     ).strip()
-    cloud_timeout_seconds: float = float(os.getenv("BRADY_CLOUD_TIMEOUT", "20.0"))
+    cloud_timeout_seconds: float = float(os.getenv("BRADY_CLOUD_TIMEOUT", "12.0"))
     max_tool_rounds: int = int(os.getenv("BRADY_MAX_TOOL_ROUNDS", "15"))
     project_root: Path = PROJECT_ROOT
     allowed_file_roots: tuple[Path, ...] = _load_allowed_roots()
@@ -157,7 +156,7 @@ class Settings:
     tts_voice: str = os.getenv("BRADY_TTS_VOICE", "batman").strip()
     tts_rate: str = os.getenv("BRADY_TTS_RATE", "+0%").strip()
     stt_provider: str = os.getenv("BRADY_STT_PROVIDER", "auto").strip().lower()
-    stt_model: str = os.getenv("BRADY_STT_MODEL", "tiny.en").strip()
+    stt_model: str = os.getenv("BRADY_STT_MODEL", "base.en").strip()
     speaker_auth_mode: str = os.getenv("BRADY_SPEAKER_AUTH", "auto").strip().lower()
     speaker_threshold: float | None = _load_optional_float("BRADY_SPEAKER_THRESHOLD")
     chrome_cdp_url: str = os.getenv("BRADY_CHROME_CDP_URL", "").strip()
@@ -165,6 +164,7 @@ class Settings:
     local_llm_url: str = os.getenv("BRADY_LOCAL_LLM_URL", "http://127.0.0.1:11434").strip()
     local_vlm_model: str = os.getenv("BRADY_LOCAL_VLM_MODEL", "qwen3-vl:2b").strip()
     local_chat_model: str = os.getenv("BRADY_LOCAL_CHAT_MODEL", "").strip()
+    push_webhook_url: str = os.getenv("BRADY_PUSH_WEBHOOK_URL", "").strip()
 
 
 settings = Settings()

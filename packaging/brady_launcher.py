@@ -107,8 +107,22 @@ def _show_error_box(title: str, message: str) -> None:
         pass
 
 
+def _log_line(log_path: Path, msg: str) -> None:
+    import datetime
+
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write(f"[{stamp}] {msg}\n")
+    except Exception:
+        pass
+
+
 def _run_core(data_dir: Path) -> None:
-    _redirect_stdio_to_log(data_dir / "logs" / "desktop_core.log")
+    log_path = data_dir / "logs" / "desktop_core.log"
+    _redirect_stdio_to_log(log_path)
+    _log_line(log_path, "Starting Brady Core process...")
     import uvicorn
     import uvicorn.config
 
@@ -121,9 +135,11 @@ def _run_core(data_dir: Path) -> None:
         if isinstance(fmt, dict):
             fmt["use_colors"] = False
 
+    _log_line(log_path, f"Creating FastAPI app on {settings.api_host}:{settings.api_port}...")
     app = create_app(
         speaker_auth=SpeakerAuthenticator.create_advanced(threshold=settings.speaker_threshold)
     )
+    _log_line(log_path, "Launching uvicorn server...")
     uvicorn.run(
         app,
         host=settings.api_host,
@@ -134,41 +150,60 @@ def _run_core(data_dir: Path) -> None:
 
 
 def _acquire_single_instance_mutex() -> tuple[int | None, bool]:
-    """Return (handle, already_running) using a per-user Win32 named mutex."""
-    if sys.platform != "win32":
-        return None, False
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, "Local\\BradyAIAssistantHost")
-    if not handle:
-        return None, False
-    already_exists = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
-    return int(handle), already_exists
+    """Return (handle, already_running) using a 64-bit-safe per-session Win32 named mutex."""
+    from core.win32_types import acquire_mutex_win32
+
+    return acquire_mutex_win32("Local\\BradyAIAssistantHost")
 
 
-def _run_host(data_dir: Path) -> None:
-    _redirect_stdio_to_log(data_dir / "logs" / "desktop_host.log")
+def _close_win32_handle(handle: int | None) -> None:
+    if sys.platform != "win32" or not handle:
+        return
+    try:
+        from core.win32_types import get_win32_libs
+
+        _user32, kernel32, _gdi32 = get_win32_libs()
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _run_host(data_dir: Path, *, open_ui_on_start: bool = True) -> None:
+    log_path = data_dir / "logs" / "desktop_host.log"
+    _redirect_stdio_to_log(log_path)
     from interfaces.windows_node.desktop_host import BradyDesktopHost
 
     mutex_handle, already_running = _acquire_single_instance_mutex()
     host = BradyDesktopHost()
     if already_running:
-        host.open_or_focus_ui()
+        _log_line(log_path, "Brady host already running — focusing UI and raising desktop widget.")
+        try:
+            import requests
+
+            requests.post(
+                f"{host.api_url}/widget/show",
+                headers={"Authorization": f"Bearer {host.api_token}"},
+                timeout=2.0,
+            )
+        except Exception:
+            pass
+        if open_ui_on_start:
+            host.open_or_focus_ui()
+        _close_win32_handle(mutex_handle)
         return
 
     try:
-        host.run(open_ui_on_start=True)
+        host.run(open_ui_on_start=open_ui_on_start, _mutex_held=True)
     finally:
-        if sys.platform == "win32" and mutex_handle:
-            try:
-                ctypes.windll.kernel32.CloseHandle(mutex_handle)
-            except Exception:
-                pass
+        _close_win32_handle(mutex_handle)
 
 
 def main() -> None:
     multiprocessing.freeze_support()
     data_dir = _resolve_data_dir()
-    is_core = "--core" in sys.argv[1:]
+    args = sys.argv[1:]
+    is_core = "--core" in args
+    start_background = "--background" in args
     log_name = "desktop_core.log" if is_core else "desktop_host.log"
 
     try:
@@ -191,7 +226,7 @@ def main() -> None:
         if is_core:
             _run_core(data_dir)
         else:
-            _run_host(data_dir)
+            _run_host(data_dir, open_ui_on_start=not start_background)
     except Exception as exc:
         log_path = data_dir / "logs" / log_name
         try:

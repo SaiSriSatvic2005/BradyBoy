@@ -478,7 +478,23 @@ class SensorToolkit:
                 capture_source = "windows_camera_app"
             else:
                 raise
-        target.write_bytes(frame_bytes)
+        out_bytes = bytes(frame_bytes)
+        try:
+            suf = target.suffix.lower()
+            fmt_map = {".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP", ".png": "PNG"}
+            want_fmt = fmt_map.get(suf)
+            if want_fmt:
+                from PIL import Image
+
+                with Image.open(BytesIO(out_bytes)) as im:
+                    detected = (im.format or "").upper()
+                    if detected and detected != want_fmt:
+                        buf = BytesIO()
+                        (im.convert("RGB") if want_fmt == "JPEG" else im).save(buf, format=want_fmt)
+                        out_bytes = buf.getvalue()
+        except Exception:
+            pass
+        target.write_bytes(out_bytes)
         self.audit.record(
             "capture_photo",
             "REVERSIBLE_WRITE",
@@ -491,7 +507,7 @@ class SensorToolkit:
             "trigger": "immediate",
             "source": capture_source,
             "saved_path": str(target),
-            "bytes": len(frame_bytes),
+            "bytes": len(out_bytes),
         }
 
     def watch_and_capture(

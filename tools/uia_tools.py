@@ -1,5 +1,7 @@
+import ctypes
 import re
 import sys
+import threading
 import time
 from typing import Any, Callable, Protocol
 
@@ -61,15 +63,27 @@ def _clean_ui_query(raw: str) -> str:
     return stripped or text
 
 SENSITIVE_UI_ACTION_PATTERNS = (
-    re.compile(r"\bsend\b", re.IGNORECASE),
+    re.compile(r"\bsend(?:\s+(?:mail|email|message|now|reply))?\b", re.IGNORECASE),
+    re.compile(r"\bforward\b", re.IGNORECASE),
     re.compile(r"\bdelete\b", re.IGNORECASE),
     re.compile(r"\bremove\b", re.IGNORECASE),
     re.compile(r"\buninstall\b", re.IGNORECASE),
     re.compile(r"\bformat\b", re.IGNORECASE),
     re.compile(r"\bempty trash\b", re.IGNORECASE),
+    re.compile(r"\b(?:un)?subscri(?:be|ption)\b", re.IGNORECASE),
     re.compile(r"\bpurchase\b", re.IGNORECASE),
-    re.compile(r"\bpay now\b", re.IGNORECASE),
-    re.compile(r"\bconfirm order\b", re.IGNORECASE),
+    re.compile(r"\bpay\s*now\b", re.IGNORECASE),
+    re.compile(r"\bconfirm\s+(?:order|payment)\b", re.IGNORECASE),
+    re.compile(r"\bplace\s+order\b", re.IGNORECASE),
+    re.compile(r"\bcheckout\b", re.IGNORECASE),
+    re.compile(r"\bbuy\s*now\b", re.IGNORECASE),
+    re.compile(r"\bupgrade\s+plan\b", re.IGNORECASE),
+    re.compile(r"\bcancel\s+(?:plan|subscription)\b", re.IGNORECASE),
+    re.compile(r"\btransfer\b", re.IGNORECASE),
+    re.compile(r"\bwire\b", re.IGNORECASE),
+    re.compile(r"\bpublish\b", re.IGNORECASE),
+    re.compile(r"\bsubmit\b", re.IGNORECASE),
+    re.compile(r"\breset\s+password\b", re.IGNORECASE),
     re.compile(r"\bsign out\b", re.IGNORECASE),
     re.compile(r"\blog out\b", re.IGNORECASE),
 )
@@ -131,19 +145,69 @@ class UiaBackend(Protocol):
     def read_window_text(self, handle: int, max_chars: int = 4000) -> str: ...
 
 
+_COM_TLS = threading.local()
+
+
+def _ensure_com_init() -> None:
+    if sys.platform != "win32" or getattr(_COM_TLS, "initialized", False):
+        return
+    try:
+        import pythoncom
+
+        pythoncom.CoInitialize()
+        _COM_TLS.initialized = True
+    except Exception:
+        pass
+
+
+def _virtual_bounds() -> tuple[int, int, int, int]:
+    if sys.platform != "win32":
+        return (0, 0, 1920, 1080)
+    try:
+        u = ctypes.windll.user32
+        x = int(u.GetSystemMetrics(76))
+        y = int(u.GetSystemMetrics(77))
+        w = int(u.GetSystemMetrics(78))
+        h = int(u.GetSystemMetrics(79))
+        if w > 0 and h > 0:
+            return (x, y, x + w, y + h)
+    except Exception:
+        pass
+    return (0, 0, 1920, 1080)
+
+
 class PywinautoUiaBackend:
     """Real Windows UIA backend powered by pywinauto (supports Win32, UWP/Store, Electron)."""
+
+    _SNAPSHOT_TTL_SECONDS = 1.5
+
+    def __init__(self):
+        self._snapshot_cache: dict[tuple[int, str], tuple[float, list[tuple[Any, dict[str, Any]]]]] = {}
+
+    def _invalidate_cache(self, handle: int | None = None) -> None:
+        if handle is None:
+            self._snapshot_cache.clear()
+            return
+        for key in [k for k in self._snapshot_cache if k[0] == int(handle)]:
+            self._snapshot_cache.pop(key, None)
 
     def _get_window(self, handle: int):
         if sys.platform != "win32":
             raise OSError("Windows UI Automation is only supported on Windows.")
         ensure_dpi_aware()
+        _ensure_com_init()
         from pywinauto import Desktop
 
         desktop = Desktop(backend="uia")
         return desktop.window(handle=int(handle))
 
-    def _iter_elements(self, win, max_scan: int = 2500, control_type: str | None = None):
+    def _iter_elements(self, win, max_scan: int = 2500, control_type: str | None = None, *, handle: int | None = None):
+        cache_key = (int(handle), (control_type or "").strip().lower()) if handle is not None else None
+        now = time.monotonic()
+        if cache_key is not None:
+            cached = self._snapshot_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < self._SNAPSHOT_TTL_SECONDS:
+                return cached[1]
         controls = []
         descendants = []
         if control_type:
@@ -185,6 +249,8 @@ class PywinautoUiaBackend:
                 }))
             except Exception:
                 continue
+        if cache_key is not None:
+            self._snapshot_cache[cache_key] = (now, controls)
         return controls
 
     def inspect_controls(
@@ -196,7 +262,11 @@ class PywinautoUiaBackend:
         win = self._get_window(handle)
         target_type = (control_type or "").strip().lower()
         results: list[dict[str, Any]] = []
-        for _, meta in self._iter_elements(win, control_type=control_type.strip() if control_type else None):
+        for _, meta in self._iter_elements(
+            win,
+            control_type=control_type.strip() if control_type else None,
+            handle=handle,
+        ):
             ctype = meta["control_type"]
             if target_type:
                 if ctype.lower() != target_type:
@@ -215,12 +285,15 @@ class PywinautoUiaBackend:
         control_type: str | None = None,
         prefer_editable: bool = False,
         _items: list[tuple[Any, dict[str, Any]]] | None = None,
+        handle: int | None = None,
     ):
         clean_raw = _clean_ui_query(element_query)
         clean = clean_raw.lower()
         target_type = (control_type or "").strip().lower()
         items = _items if _items is not None else self._iter_elements(
-            win, control_type=control_type.strip() if control_type else None
+            win,
+            control_type=control_type.strip() if control_type else None,
+            handle=handle,
         )
 
         def _matches_type(meta: dict[str, Any]) -> bool:
@@ -255,7 +328,12 @@ class PywinautoUiaBackend:
                 continue
 
             b = meta.get("bounds") or {}
-            on_screen = 0 if (b.get("left", -1) >= 0 and b.get("top", -1) >= 0 and b.get("width", 0) >= 4 and b.get("height", 0) >= 4) else 1
+            vx0, vy0, vx1, vy1 = _virtual_bounds()
+            bl = int(b.get("left", vx0 - 1))
+            bt = int(b.get("top", vy0 - 1))
+            bw = int(b.get("width", 0))
+            bh = int(b.get("height", 0))
+            on_screen = 0 if (bw >= 4 and bh >= 4 and bl + bw > vx0 and bl < vx1 and bt + bh > vy0 and bt < vy1) else 1
             area = int(b.get("width", 9999)) * int(b.get("height", 9999))
             ctype = meta["control_type"]
             interactive_rank = 0 if ctype in INTERACTIVE_CONTROL_TYPES else (
@@ -353,7 +431,7 @@ class PywinautoUiaBackend:
         control_type: str | None = None,
     ) -> dict[str, Any]:
         win = self._get_window(handle)
-        _, meta = self._find_matching_control(win, element_query, control_type)
+        _, meta = self._find_matching_control(win, element_query, control_type, handle=handle)
         return meta
 
     def click_control(
@@ -365,7 +443,7 @@ class PywinautoUiaBackend:
     ) -> dict[str, Any]:
         clean_button = normalize_click_button(button)
         win = self._get_window(handle)
-        ctrl, meta = self._find_matching_control(win, element_query, control_type)
+        ctrl, meta = self._find_matching_control(win, element_query, control_type, handle=handle)
         if not meta.get("enabled", True):
             raise RuntimeError(f"UI element '{meta['name'] or meta['automation_id']}' is disabled.")
 
@@ -384,9 +462,11 @@ class PywinautoUiaBackend:
         # directly via pywinauto click_input() (which respects SM_SWAPBUTTON internally).
         if clean_button == "right":
             ctrl.click_input(button="right")
+            self._invalidate_cache(handle)
             return {"clicked_element": label, "button": clean_button, **meta}
         if clean_button == "double":
             ctrl.click_input(button="left", double=True)
+            self._invalidate_cache(handle)
             return {"clicked_element": label, "button": clean_button, **meta}
 
         ctype = meta.get("control_type", "")
@@ -417,6 +497,7 @@ class PywinautoUiaBackend:
             except Exception:
                 if not activated:
                     raise
+        self._invalidate_cache(handle)
         return {"clicked_element": label, "button": clean_button, **meta}
 
     def set_text_control(
@@ -429,7 +510,7 @@ class PywinautoUiaBackend:
         escaped_text = _escape_pywinauto_type_keys(text)
         win = self._get_window(handle)
         query = (element_query or "").strip()
-        items = self._iter_elements(win)
+        items = self._iter_elements(win, handle=handle)
         resolved_from_label: str | None = None
 
         if not query or query.lower() == "active":
@@ -489,6 +570,7 @@ class PywinautoUiaBackend:
 
         if press_enter:
             ctrl.type_keys("{ENTER}")
+        self._invalidate_cache(handle)
         result: dict[str, Any] = {
             "typed_into": meta["name"] or meta["automation_id"],
             "control_type": ctype,
@@ -594,11 +676,20 @@ class UiaToolkit:
         if len(text) > 2000:
             raise ValueError("text exceeds 2000 character safety cap.")
         win = self._resolve_safe_window(window_title)
+        clean_el = (element_name or "active").strip()
+        # Require explicit user confirmation before pressing Enter to SEND inside messaging/mail apps
+        # (searching chats/contacts stays frictionless!).
+        if press_enter and not is_tool_approved() and "search" not in clean_el.lower():
+            win_low = str(win.get("title") or "").lower()
+            if any(tok in win_low for tok in ("whatsapp", "gmail", "outlook", "discord", "slack", "telegram", "instagram", "messenger", "teams", "messages")):
+                raise ApprovalRequiredError(
+                    f"Sending message '{text[:60]}' in '{win['title']}' requires explicit user confirmation."
+                )
         self.window_toolkit.backend.focus_handle(int(win["handle"]))
         time.sleep(0.12)
         res = self.backend.set_text_control(
             int(win["handle"]),
-            (element_name or "active").strip(),
+            clean_el,
             text,
             press_enter=bool(press_enter),
         )
@@ -637,6 +728,29 @@ class UiaToolkit:
             return find_fn(hwnd, query.strip(), None)
         except Exception:
             return None
+
+    def list_foreground_elements(self, max_elements: int = 35) -> list[dict[str, Any]]:
+        """Return cached interactive UIA elements from the foreground window for 1-call Set-of-Mark grounding."""
+        if sys.platform != "win32":
+            return []
+        inspect_fn = getattr(self.backend, "inspect_controls", None)
+        if not callable(inspect_fn):
+            return []
+        hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if hwnd <= 0:
+            return []
+        buf_len = int(ctypes.windll.user32.GetWindowTextLengthW(hwnd) or 0)
+        title = ""
+        if buf_len > 0:
+            buf = ctypes.create_unicode_buffer(buf_len + 1)
+            ctypes.windll.user32.GetWindowTextW(hwnd, buf, buf_len + 1)
+            title = buf.value.strip()
+        if title and is_sensitive_window_title(title):
+            return []
+        try:
+            return list(inspect_fn(hwnd, max_elements=max(1, min(60, int(max_elements))), control_type=None))
+        except Exception:
+            return []
 
     def navigate_menu_path(
         self,

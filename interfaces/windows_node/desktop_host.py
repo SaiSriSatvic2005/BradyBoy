@@ -3,6 +3,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import threading
@@ -14,6 +15,43 @@ import requests
 
 from config.settings import APP_ROOT, IS_PACKAGED, PROJECT_ROOT, settings
 from core.safety import redact_secrets
+
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+_TOAST_QUEUE: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=32)
+_TOAST_WORKER_LOCK = threading.Lock()
+_TOAST_WORKER_STARTED = False
+
+HOST_MUTEX_NAME = "Local\\BradyAIAssistantHost"
+WIDGET_MUTEX_NAME = "Local\\BradyAIAssistantWidget"
+
+
+def acquire_named_mutex(name: str) -> tuple[int | None, bool]:
+    """Acquire a per-session Win32 named mutex with 64-bit HANDLE safety and use_last_error=True."""
+    if sys.platform != "win32":
+        return None, False
+    from core.win32_types import acquire_mutex_win32
+
+    return acquire_mutex_win32(name)
+
+
+def release_named_mutex(handle: int | None) -> None:
+    if sys.platform != "win32" or not handle:
+        return
+    try:
+        ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _show_error_dialog(title: str, message: str) -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(None, str(message), str(title), 0x10)
+            return
+        except Exception:
+            pass
+    show_windows_toast(title, message)
 
 
 PACKAGED_DESKTOP_EXE = APP_ROOT / "ui" / "brady_mobile.exe"
@@ -80,8 +118,8 @@ def create_tray_icon_image(active: bool = False) -> Image.Image:
     return img
 
 
-def show_windows_toast(title: str, body: str) -> bool:
-    """Display a non-blocking Windows toast notification safely via UTF-8 Base64 PowerShell."""
+def _emit_windows_toast_sync(title: str, body: str) -> bool:
+    """Display a Windows toast notification safely via UTF-8 Base64 PowerShell."""
     if sys.platform != "win32":
         return False
     clean_title = redact_secrets((title or "Brady AI").strip())[:120]
@@ -111,6 +149,40 @@ def show_windows_toast(title: str, body: str) -> bool:
         )
         return res.returncode == 0
     except Exception:
+        return False
+
+
+def _toast_worker_loop() -> None:
+    while True:
+        title, body = _TOAST_QUEUE.get()
+        try:
+            _emit_windows_toast_sync(title, body)
+        except Exception:
+            pass
+        finally:
+            _TOAST_QUEUE.task_done()
+
+
+def _ensure_toast_worker() -> None:
+    global _TOAST_WORKER_STARTED
+    with _TOAST_WORKER_LOCK:
+        if _TOAST_WORKER_STARTED:
+            return
+        threading.Thread(target=_toast_worker_loop, daemon=True, name="brady-toast-worker").start()
+        _TOAST_WORKER_STARTED = True
+
+
+def show_windows_toast(title: str, body: str, *, blocking: bool = False) -> bool:
+    """Queue a non-blocking Windows toast notification on a dedicated background worker."""
+    if sys.platform != "win32":
+        return False
+    if blocking:
+        return _emit_windows_toast_sync(title, body)
+    _ensure_toast_worker()
+    try:
+        _TOAST_QUEUE.put_nowait((title, body))
+        return True
+    except queue.Full:
         return False
 
 
@@ -207,8 +279,121 @@ class BradyDesktopHost:
         self._restart_timestamps: list[float] = []
         self._restart_budget_warned = False
         self._watchdog_thread: threading.Thread | None = None
+        self._http_tls = threading.local()
+        self._last_ui_spawn_at = 0.0
+        self._widget = None
         self._tray = None
-        self._hotkey = GlobalHotkeyListener(self.open_or_focus_ui)
+        self._icon_cache: dict[bool, Image.Image] = {}
+        self._overlay = None
+        self._spotlight = None
+        self._ws_sync_thread: threading.Thread | None = None
+        self._hotkey = GlobalHotkeyListener(self.open_spotlight_bar)
+
+    def _get_tray_icon(self, active: bool = False) -> Image.Image:
+        key = bool(active)
+        cached = self._icon_cache.get(key)
+        if cached is None:
+            cached = create_tray_icon_image(active=key)
+            self._icon_cache[key] = cached
+        return cached
+
+    def open_spotlight_bar(self) -> None:
+        if self._spotlight is None:
+            from interfaces.windows_node.spotlight_bar import SpotlightCommandBar
+
+            self._spotlight = SpotlightCommandBar(
+                api_url=self.api_url,
+                api_token=self.api_token,
+                on_open_studio=self.open_or_focus_ui,
+                on_single_mic=self.trigger_single_mic_turn,
+            )
+        self._spotlight.toggle()
+
+    def _start_ws_sync_listener(self) -> None:
+        if self._ws_sync_thread is not None and self._ws_sync_thread.is_alive():
+            return
+
+        def _worker() -> None:
+            while not self._shutting_down:
+                try:
+                    import websocket  # type: ignore[import-untyped]
+                except Exception:
+                    return
+                try:
+                    import json
+                    from urllib.parse import quote
+
+                    ticket = ""
+                    try:
+                        tr = self._http_post(f"{self.api_url}/auth/ws_ticket", headers=self._headers, timeout=3.0)
+                        if tr.status_code == 200:
+                            ticket = str(tr.json().get("ticket") or "")
+                    except Exception:
+                        ticket = ""
+                    if not ticket:
+                        if self._stop_event.wait(3.0):
+                            break
+                        continue
+                    ws_base = self.api_url.replace("https://", "wss://").replace("http://", "ws://")
+                    ws = websocket.create_connection(f"{ws_base}/ws/chat?ticket={quote(ticket, safe='')}", timeout=60.0)
+                    try:
+                        while not self._shutting_down:
+                            try:
+                                raw = ws.recv()
+                            except websocket.WebSocketTimeoutException:
+                                ws.ping()
+                                continue
+                            if not raw:
+                                break
+
+                            msg = json.loads(raw)
+                            mtype = msg.get("type")
+                            if mtype == "voice_partial":
+                                ptxt = str(msg.get("text") or "").strip()
+                                if ptxt and self._overlay is not None:
+                                    self._overlay.show_caption(f"Hearing: {ptxt}", tone="listening", duration_ms=1400)
+                            elif mtype == "voice_status":
+                                if isinstance(msg.get("live_running"), bool):
+                                    live = bool(msg["live_running"])
+                                    if self._tray is not None:
+                                        self._tray.icon = self._get_tray_icon(active=live)
+                                    if self._overlay is not None:
+                                        self._overlay.set_edge_state("listening" if live else "idle")
+                                txt = str(msg.get("message") or "").strip()
+                                if txt and self._overlay is not None:
+                                    self._overlay.show_caption(txt, tone="listening", duration_ms=1800)
+                            elif mtype == "overlay_event" and self._overlay is not None:
+                                ev = msg.get("event")
+                                if isinstance(ev, dict):
+                                    self._overlay.emit(ev)
+                            elif mtype == "turn_interrupted" and self._overlay is not None:
+                                self._overlay.set_edge_state("paused" if msg.get("paused_by_user") else "idle")
+                                self._overlay.show_caption(str(msg.get("message") or "Stopped"), tone="paused", duration_ms=2600)
+                    finally:
+                        ws.close()
+                except Exception:
+                    if self._stop_event.wait(3.0):
+                        break
+
+        self._ws_sync_thread = threading.Thread(target=_worker, daemon=True, name="brady-host-ws-sync")
+        self._ws_sync_thread.start()
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._http_tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._http_tls.session = sess
+        return sess
+
+    def _http_get(self, url: str, **kwargs):
+        if requests.get is not _ORIG_REQUESTS_GET:
+            return requests.get(url, **kwargs)
+        return self._get_session().get(url, **kwargs)
+
+    def _http_post(self, url: str, **kwargs):
+        if requests.post is not _ORIG_REQUESTS_POST:
+            return requests.post(url, **kwargs)
+        return self._get_session().post(url, **kwargs)
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -216,12 +401,22 @@ class BradyDesktopHost:
 
     def is_core_healthy(self) -> bool:
         try:
-            resp = requests.get(f"{self.api_url}/health", timeout=1.5)
+            resp = self._http_get(f"{self.api_url}/health", timeout=1.5)
             return resp.status_code == 200
         except Exception:
             return False
 
-    def ensure_core_running(self, timeout_seconds: float = 25.0) -> None:
+    def _log_host(self, message: str) -> None:
+        try:
+            log_dir = PROJECT_ROOT / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(log_dir / "desktop_host.log", "a", encoding="utf-8", errors="replace") as fh:
+                fh.write(f"[{stamp}] {redact_secrets(message)}\n")
+        except Exception:
+            pass
+
+    def ensure_core_running(self, timeout_seconds: float = 75.0) -> None:
         with self._core_lock:
             if self.is_core_healthy():
                 try:
@@ -261,31 +456,40 @@ class BradyDesktopHost:
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             log_dir = PROJECT_ROOT / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
-            core_log = open(log_dir / "desktop_core.log", "a", encoding="utf-8", errors="replace")
-            try:
-                self._core_proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(PROJECT_ROOT),
-                    env=env,
-                    stdout=core_log,
-                    stderr=subprocess.STDOUT,
-                    creationflags=creation_flags,
-                    shell=False,
-                )
-            finally:
-                core_log.close()
-            deadline = time.monotonic() + timeout_seconds
+            # Only spawn a new Core if none is currently alive from a previous cold start
+            if self._core_proc is None or self._core_proc.poll() is not None:
+                self._log_host(f"Starting Brady Core subprocess: {cmd}")
+                core_log = open(log_dir / "desktop_core.log", "a", encoding="utf-8", errors="replace")
+                try:
+                    self._core_proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(PROJECT_ROOT),
+                        env=env,
+                        stdout=core_log,
+                        stderr=subprocess.STDOUT,
+                        creationflags=creation_flags,
+                        shell=False,
+                    )
+                finally:
+                    core_log.close()
+            t0 = time.monotonic()
+            deadline = t0 + timeout_seconds
             while time.monotonic() < deadline:
                 if self._shutting_down:
                     return
                 if self.is_core_healthy():
+                    elapsed = time.monotonic() - t0
+                    self._log_host(f"Brady Core ready in {elapsed:.1f}s.")
                     self._restart_budget_warned = False
                     return
-                if self._core_proc.poll() is not None:
+                if self._core_proc is not None and self._core_proc.poll() is not None:
+                    code = self._core_proc.returncode
+                    self._log_host(f"Brady Core exited early with code {code}.")
                     raise RuntimeError(
-                        f"Brady FastAPI Core exited unexpectedly during startup (check {log_dir / 'desktop_core.log'})."
+                        f"Brady FastAPI Core exited unexpectedly during startup (code {code}; check {log_dir / 'desktop_core.log'})."
                     )
-                time.sleep(0.25)
+                time.sleep(0.35)
+            self._log_host(f"Timed out after {timeout_seconds:.0f}s waiting for Brady Core.")
             raise TimeoutError("Timed out waiting for Brady FastAPI Core to become ready.")
 
     def _can_auto_restart(self, now: float | None = None, window_seconds: float = 300.0, max_restarts: int = 5) -> bool:
@@ -310,7 +514,7 @@ class BradyDesktopHost:
         try:
             self.ensure_core_running()
             if self._tray is not None:
-                self._tray.icon = create_tray_icon_image(active=False)
+                self._tray.icon = self._get_tray_icon(active=False)
             if announce and not self._shutting_down:
                 show_windows_toast("Brady Core Recovered", "Brady Core restarted automatically.")
             return True
@@ -339,7 +543,7 @@ class BradyDesktopHost:
                 continue
             consecutive_offline = 0
 
-    def open_or_focus_ui(self) -> None:
+    def open_or_focus_ui(self) -> bool:
         if not self._shutting_down and not self.is_core_healthy():
             threading.Thread(
                 target=self._recover_core_safely,
@@ -353,22 +557,49 @@ class BradyDesktopHost:
             for win in win_tk.list_open_windows():
                 proc = str(win.get("process_name") or "").lower()
                 title = str(win.get("title") or "").strip()
-                if proc in {"brady_mobile.exe", "brady.exe"} or title == "Brady AI Assistant":
-                    win_tk.backend.focus_handle(int(win["handle"]))
-                    return
-        except Exception:
-            pass
+                title_l = title.lower()
+                # NEVER match Brady.exe or "Brady Widget" — that is the floating orb, NOT Brady Studio!
+                if proc == "brady.exe" or title_l == "brady widget":
+                    continue
+                if proc == "brady_mobile.exe" or title == "Brady AI Assistant":
+                    hwnd = int(win["handle"])
+                    if sys.platform == "win32":
+                        try:
+                            user32 = ctypes.windll.user32
+                            if user32.IsIconic(hwnd):
+                                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        except Exception:
+                            pass
+                    win_tk.backend.focus_handle(hwnd)
+                    self._log_host(f"Focused existing Brady Studio window (hwnd={hwnd}, proc={proc}).")
+                    return True
+        except Exception as err:
+            self._log_host(f"Window focus lookup error: {err}")
 
         exe = self.desktop_exe or find_desktop_executable()
         if exe is None or not exe.is_file():
-            show_windows_toast(
-                "Brady Desktop UI Missing",
-                "Run 'flutter build windows --release' inside mobile/ first.",
+            msg = (
+                "Brady Studio UI (ui\\brady_mobile.exe) was not found.\n\n"
+                "If you shared only Brady.exe, please run the full installer "
+                "(BradyAI-Setup-2.0.0.exe) so the Studio UI and runtime libraries are installed."
             )
-            return
+            self._log_host(f"Missing Brady Studio executable (checked packaged & dev paths).")
+            threading.Thread(
+                target=_show_error_dialog,
+                args=("Brady Studio UI Missing", msg),
+                daemon=True,
+            ).start()
+            return False
 
-        if self._ui_proc is not None and self._ui_proc.poll() is None:
-            return
+        # Guard against double-click spawning 2 Studio windows during startup,
+        # without permanently locking out relaunches if a prior process got stuck without a window.
+        if (
+            self._ui_proc is not None
+            and self._ui_proc.poll() is None
+            and (time.monotonic() - self._last_ui_spawn_at) < 6.0
+        ):
+            self._log_host("Brady Studio launch already in progress; waiting.")
+            return True
 
         env = {
             **os.environ,
@@ -376,7 +607,41 @@ class BradyDesktopHost:
             "BRADY_API_TOKEN": self.api_token,
             "BRADY_DATA_DIR": str(PROJECT_ROOT),
         }
-        self._ui_proc = subprocess.Popen([str(exe)], cwd=str(exe.parent), env=env, shell=False)
+        try:
+            proc = subprocess.Popen([str(exe)], cwd=str(exe.parent), env=env, shell=False)
+            self._ui_proc = proc
+            self._last_ui_spawn_at = time.monotonic()
+            self._log_host(f"Launched Brady Studio UI: {exe} (pid={proc.pid})")
+
+            def _watch_ui_exit() -> None:
+                time.sleep(2.0)
+                code = proc.poll()
+                if code is not None and code != 0 and not self._shutting_down:
+                    hint = (
+                        " (missing Visual C++ runtime DLL?)"
+                        if code in (-1073741515, 3221225781)
+                        else ""
+                    )
+                    err = (
+                        f"Brady Studio exited immediately with code {code}{hint}.\n"
+                        f"Executable: {exe}\n\n"
+                        "Install the Microsoft Visual C++ 2015–2022 Redistributable (x64) "
+                        "or reinstall using BradyAI-Setup-2.0.0.exe."
+                    )
+                    self._log_host(err)
+                    _show_error_dialog("Brady Studio Failed to Start", err)
+
+            threading.Thread(target=_watch_ui_exit, daemon=True, name="brady-ui-watch").start()
+            return True
+        except Exception as err:
+            err_msg = redact_secrets(f"Failed to launch Brady Studio ({exe}): {err}")
+            self._log_host(err_msg)
+            threading.Thread(
+                target=_show_error_dialog,
+                args=("Brady Studio Launch Error", err_msg),
+                daemon=True,
+            ).start()
+            return False
 
     def toggle_live_mic(self) -> bool:
         try:
@@ -388,7 +653,7 @@ class BradyDesktopHost:
             res = requests.post(f"{self.api_url}{endpoint}", headers=self._headers, timeout=6).json()
             new_state = bool(res.get("live_running"))
             if self._tray is not None:
-                self._tray.icon = create_tray_icon_image(active=new_state)
+                self._tray.icon = self._get_tray_icon(active=new_state)
             show_windows_toast(
                 "Brady Live Mic",
                 "Always-on listening is ACTIVE." if new_state else "Live listening paused.",
@@ -407,10 +672,63 @@ class BradyDesktopHost:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def show_floating_widget(self) -> bool:
+        try:
+            requests.post(
+                f"{self.api_url}/widget/show",
+                headers=self._headers,
+                timeout=2.0,
+            )
+        except Exception:
+            pass
+        if self._widget is None:
+            return self.toggle_floating_widget()
+        if hasattr(self._widget, "show_now"):
+            self._widget.show_now()
+            return True
+        if not self._widget._visible.is_set():
+            return bool(self._widget.toggle_visibility())
+        return True
+
+    def toggle_floating_widget(self) -> bool:
+        if self._widget is None:
+            from interfaces.windows_node.desktop_widget import FloatingDesktopWidget
+
+            def _status_probe() -> tuple[bool, bool]:
+                try:
+                    r = requests.get(f"{self.api_url}/voice/status", headers=self._headers, timeout=1.5)
+                    if r.status_code == 200:
+                        return True, bool(r.json().get("live_running"))
+                    return False, False
+                except Exception:
+                    return False, False
+
+            self._widget = FloatingDesktopWidget(
+                on_open_ui=self.open_or_focus_ui,
+                on_toggle_mic=self.toggle_live_mic,
+                on_single_mic=self.trigger_single_mic_turn,
+                status_provider=_status_probe,
+                api_url=self.api_url,
+                api_token=self.api_token,
+            )
+            self._widget.start()
+            return True
+        return bool(self._widget.toggle_visibility())
+
     def shutdown(self) -> None:
         self._shutting_down = True
         self._stop_event.set()
         self._hotkey.stop()
+        if self._overlay is not None:
+            try:
+                self._overlay.stop()
+            except Exception:
+                pass
+        if self._widget is not None:
+            try:
+                self._widget.stop()
+            except Exception:
+                pass
         try:
             requests.post(f"{self.api_url}/voice/live/stop", headers=self._headers, timeout=2)
         except Exception:
@@ -455,6 +773,8 @@ class BradyDesktopHost:
         except Exception:
             pass
 
+        if proc.poll() is not None:
+            return
         if sys.platform == "win32" and isinstance(pid, int) and pid > 0:
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
@@ -474,20 +794,66 @@ class BradyDesktopHost:
                 except Exception:
                     pass
 
-    def run(self, open_ui_on_start: bool = True) -> None:
+    def run(self, open_ui_on_start: bool = True, *, _mutex_held: bool = False) -> None:
         import pystray
+
+        mutex_handle = None
+        if not _mutex_held:
+            mutex_handle, already_running = acquire_named_mutex(HOST_MUTEX_NAME)
+            if already_running:
+                self._log_host("Brady host mutex already held — focusing Studio & showing widget instead of spawning duplicate orb.")
+                self.show_floating_widget()
+                if open_ui_on_start:
+                    self.open_or_focus_ui()
+                release_named_mutex(mutex_handle)
+                return
 
         self._shutting_down = False
         self._stop_event.clear()
-        self.ensure_core_running()
+        # Establish Per-Monitor DPI awareness BEFORE launching any Tk UI thread
+        # so floating widget, overlay, and spotlight all share exact physical pixel coordinates.
+        try:
+            from tools.computer_tools import ensure_dpi_aware
+
+            ensure_dpi_aware()
+        except Exception:
+            pass
+        self._hotkey.start()
+        # Start click-through visual overlay (0% CPU when hidden)
+        try:
+            from interfaces.windows_node.screen_overlay import ScreenOverlay
+
+            self._overlay = ScreenOverlay()
+            self._overlay.start()
+        except Exception as err:
+            self._log_host(f"Screen overlay unavailable: {err}")
+        # Start desktop widget immediately so it is ALWAYS accessible even while Core warms up
+        try:
+            self.toggle_floating_widget()
+        except Exception as err:
+            self._log_host(f"Failed to start floating desktop widget: {err}")
+            show_windows_toast("Brady Widget Error", redact_secrets(str(err)))
+
+        try:
+            self.ensure_core_running()
+        except TimeoutError as err:
+            self._log_host(f"Core slow to start (continuing with watchdog retry): {err}")
+            show_windows_toast("Brady Core Starting", "Core is taking longer to warm up — retrying automatically.")
+        except RuntimeError as err:
+            self._log_host(f"Core startup warning: {err}")
+            show_windows_toast("Brady Core Warning", redact_secrets(str(err)))
+
         self._watchdog_thread = threading.Thread(target=self._core_watchdog_loop, daemon=True)
         self._watchdog_thread.start()
-        self._hotkey.start()
+        self._start_ws_sync_listener()
         if open_ui_on_start:
             self.open_or_focus_ui()
 
         menu = pystray.Menu(
             pystray.MenuItem("Open Brady", lambda _icon, _item: self.open_or_focus_ui(), default=True),
+            pystray.MenuItem(f"Quick Command ({self._hotkey.registered_label})", lambda _icon, _item: self.open_spotlight_bar()),
+            pystray.MenuItem("Show Desktop Widget", lambda _icon, _item: self.show_floating_widget()),
+            pystray.MenuItem("Hide / Toggle Widget", lambda _icon, _item: self.toggle_floating_widget()),
             pystray.MenuItem("Toggle Live Mic", lambda _icon, _item: self.toggle_live_mic()),
             pystray.MenuItem("1-Turn Voice Command", lambda _icon, _item: self.trigger_single_mic_turn()),
             pystray.Menu.SEPARATOR,
@@ -495,14 +861,15 @@ class BradyDesktopHost:
         )
         self._tray = pystray.Icon(
             "brady_desktop",
-            create_tray_icon_image(active=False),
-            f"Brady AI ({self._hotkey.registered_label} to open)",
+            self._get_tray_icon(active=False),
+            f"Brady AI ({self._hotkey.registered_label} for Quick Command)",
             menu,
         )
         try:
             self._tray.run()
         finally:
             self.shutdown()
+            release_named_mutex(mutex_handle)
 
 
 def main() -> None:
